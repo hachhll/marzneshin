@@ -63,22 +63,23 @@ These rules apply **unconditionally** to every session, diagnostic check, code e
 
 ## 4. Client & Cluster Standards
 
-- **Mandatory Next Milestone (Blocking Prerequisite before `>2` devices):**
-  - Implement and deploy [`openspec/changes/multi-exit-bridge-cluster/`](./openspec/changes/multi-exit-bridge-cluster/proposal.md) before scaling users/devices or issuing mobile media profiles.
+- **Multi-Exit Bridge Architecture (Implemented):**
+  - Deployed via [`openspec/changes/archive/2026-11-22-multi-exit-bridge-cluster/`](./openspec/changes/archive/2026-11-22-multi-exit-bridge-cluster/proposal.md): static `UUID -> upstream` binding, strict `ai-isolated` vs `media` isolation, and per-user versioned bundles.
 - **No `urltest`:** Client outbounds MUST use manual `selector` only (`interrupt_exist_connections: true`).
-- **No raw `vless://` / `links.txt` for `media-consumer` users:** Distribute ONLY managed `Selective` `sing-box` JSON profiles (never unrouted raw URIs/QR for `v2rayNG` or unsplit mobile clients). Reserve `links.txt`/QR bootstrapping strictly for `ai-owner`.
+- **No raw `vless://` / `links.txt` for non-owner profiles (`media-selective`, `media-router`, `ai-user`):** Distribute ONLY managed `Selective` `sing-box` JSON profiles (never unrouted raw URIs/QR for `v2rayNG` or unsplit mobile clients). Reserve `links.txt`/QR bootstrapping strictly for `ai-owner`.
 - **Subnet, ASN & Quarantine Discipline:**
   - Separate `exit-ai` and `exit-media-*` by `/24` IPv4 subnet and ideally distinct ASN/hoster (mitigates ~80% subnet-level contagion from VPS neighbors); separate root domain is optional/recommended.
   - If `cluster_watch.py` or handshake checks indicate an active IP/TLS quarantine (sharp `TCPSynRetrans`/`TCPTimeouts` spike or handshake drop while TCP/SSH works), **immediately halt client traffic and disable auto-reconnects** on that node — never flood VLESS packets into a 3–7 day quarantine, or it escalates to a permanent ban.
-- **`media-consumer` role (up to ~20 devices across `exit-media-*`, ~8–10 per exit):**
-  - Strictly mobile-only: vanilla **`sing-box >= 1.14`** on **Android (SFA)** and **iOS (SFI — App Store `sing-box MT` by Metamerism LLC, replacing removed `sing-box VT`)** with per-user versioned JSON (`media-selective`), imported manually as a **Local** profile (zero `/sub/` Remote URLs, no `v2rayTun`/`Streisand`/`Shadowrocket`).
-  - Proxy ONLY: YouTube, Instagram, Telegram, TikTok, WhatsApp (`route.final: "direct"`, `dns.final: "dns-local"`).
+- **`media-consumer` / `media-router` roles (across `exit-media-*`, ~8–10 devices per exit):**
+  - `media-selective` (mobile-only): vanilla **`sing-box >= 1.14`** on **Android (SFA)** and **iOS (SFI — App Store `sing-box MT` by Metamerism LLC)** imported manually as a **Local** profile (zero `/sub/` Remote URLs, no `v2rayTun`/`Streisand`/`Shadowrocket`), proxying media (YouTube, Instagram, Telegram, TikTok, WhatsApp, Yazio) + Google Play + blocked AI domains (`route.final: "direct"`, `dns.final: "dns-local"`).
+  - `media-router` (OpenWrt on dedicated `media` exits only, never on `ai-isolated`): `openwrt-outbound.json` (`podkop`) + `openwrt-singbox.json` (`tproxy` Media-Selective).
   - iOS profiles MUST omit `package_name`, `process_name`, `override_android_vpn`, `interface_name`, and oversized `.srs` lists (Apple 50 MB NetworkExtension RAM ceiling); disable **iCloud Private Relay** and conflicting third-party DNS/DoH profiles on iOS devices.
-- **`ai-owner` role (strictly 1 admin -> `exit-ai`):**
-  - Full 5-OS suite: Android (SFA), iOS (SFI / `sing-box MT` Local import), Windows 11 (Throne), Linux (`sing-box` / `xray-client`), OpenWrt (`podkop` + standalone `openwrt-outbound.json` OR router-native `openwrt-singbox.json` using `tproxy`/`fw4`-integrated `tun`).
+- **`ai-owner` & `ai-user` roles (`exit-ai`):**
+  - `ai-owner` 6-OS suite: Android (SFA), iOS (SFI / `sing-box MT` Local import), Windows 11 (Throne), macOS (`sing-box`), Linux (`sing-box` / `xray-client`), OpenWrt (`podkop` + standalone `openwrt-outbound.json` OR router-native `openwrt-singbox.json` using `tproxy`/`fw4`-integrated `tun`).
+  - `ai-user` (AI/Dev): `linux-ai-user.json` + `macos-ai-user.json` (hybrid Selective TUN excluding RFC1918 subnets + local `mixed-in` `127.0.0.1:2080`, zero `links.txt`).
   - Never copy desktop/mobile `auto_route` JSON verbatim to OpenWrt (conflicts with `fw4`/`nftables` and `dnsmasq`, plus `.srs` RAM limits); never route an entire household LAN in `Full Tunnel` through `exit-ai` (use `Selective` or dedicated VLAN/PBR for trusted work devices, and enforce `UDP 443/3478/19302`, `HTTPS` DNS RR, `::/0`, and telemetry blocks on the router).
   - Full Tunnel and AI-Selective profiles (see [SINGBOX_CLIENT_REQUIREMENTS.md](./SINGBOX_CLIENT_REQUIREMENTS.md)).
-- **Multi-exit bridge capacity:** Target `2 GB RAM + 1 GB swap` on `mos` before scaling past 2–3 users; static `UUID -> upstream` binding via SSH CLI.
+- **Multi-exit bridge capacity:** Target `2 GB RAM + 1 GB swap` on `mos` before scaling past 2–3 users; static `UUID -> upstream` binding via SSH CLI or `vpn-admin`.
 
 ---
 
@@ -88,9 +89,19 @@ Use ONLY passive commands from the workstation or over SSH (`ssh mos`, `ssh serv
 
 ```bash
 # Recommended one-command passive delta check from workstation (0 server disk writes, 0 retries)
+# Global standalone commands (installed in ~/.local/lib/marzneshin/tools/ -> ~/.local/bin/):
+cluster-watch                       # manual read-only check (preserves scheduled 3.5h windows)
+vpn-admin                           # interactive console ([11] Diagnostics: watch/alerts.log/tg test)
+alert-telegram --test               # one-shot Telegram delivery verification
+systemctl --user list-timers marzneshin-watch.timer
+journalctl --user -u marzneshin-watch.service -n 30 --no-pager
+
+# Or directly from the dev repo:
 python3 tools/cluster_watch.py
-# Or reset bridge in-memory byte counters after reading (3-4h window)
 python3 tools/cluster_watch.py --reset-stats
+
+# Sync updated scripts from dev repo to standalone workstation install (preserves ~/.local/lib/marzneshin/tools/.env):
+cp ~/Development/marzneshin/tools/{cluster_watch,alert_telegram,vpn_admin}.py ~/.local/lib/marzneshin/tools/ && chmod 700 ~/.local/lib/marzneshin/tools/*.py
 
 # Direct passive health & kernel counters over SSH (zero network emission)
 sudo docker ps --format "table {{.Names}}\t{{.Status}}"
@@ -113,8 +124,10 @@ Before any code deployment, run local tests:
 
 ## 6. Reference & Archived Context
 
+- Project overview & workstation ops: [README.md](./README.md)
 - Current client spec: [SINGBOX_CLIENT_REQUIREMENTS.md](./SINGBOX_CLIENT_REQUIREMENTS.md)
-- Mandatory next OpenSpec change: [openspec/changes/multi-exit-bridge-cluster/](./openspec/changes/multi-exit-bridge-cluster/)
+- End-user client setup guide: [docs/CLIENT_SETUP_GUIDE.md](./docs/CLIENT_SETUP_GUIDE.md)
+- Recent OpenSpec changes: [vpn-admin-console](./openspec/changes/vpn-admin-console/proposal.md), [scheduled-watchdog-telegram-alerts](./openspec/changes/scheduled-watchdog-telegram-alerts/proposal.md), [multi-exit-bridge-cluster (archived)](./openspec/changes/archive/2026-11-22-multi-exit-bridge-cluster/proposal.md)
 - Historical RCA & DPI research (archived): [docs/archive/](./docs/archive/) (`RCA_SERVER_FAM_2026-11-15.md`, `RISK_TRACKING_AND_MITIGATION.md`, `DEPLOYMENT_SAFETY_PROTOCOL.md`, `HANDOVER_CONTEXT_2026-11-15.md`, `HANDOVER_CONTEXT_2026-11-16.md`, `DRIFT-TO-XHTTP.md`, `DPI_RESEARCH_HABR_1109052_2026-11-21.md`)
 
 ---

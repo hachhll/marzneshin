@@ -267,6 +267,7 @@ def test_selective_whitelist_singbox_profiles_for_windows_and_android(tmp_path: 
     )
     assert paths["throne_selective"].exists()
     assert paths["android_selective"].exists()
+    assert "com.android.vending" in SELECTIVE_ANDROID_PACKAGES
 
     win_sel = json.loads(paths["throne_selective"].read_text())
     and_sel = json.loads(paths["android_selective"].read_text())
@@ -482,6 +483,12 @@ def test_media_consumer_mobile_only_profiles_and_no_raw_links(tmp_path: Path):
             "bytegecko.com",
             "whatsapp.com",
             "yazio.com",
+            "play.google.com",
+            "play.googleapis.com",
+            "play-fe.googleapis.com",
+            "play-lh.googleusercontent.com",
+            "android.clients.google.com",
+            "xn--ngstr-lra8j.com",
         ):
             assert media_dom in serialized
         # Wildcard google.com / googleapis.com stay excluded from media-selective
@@ -499,17 +506,17 @@ def test_media_consumer_mobile_only_profiles_and_no_raw_links(tmp_path: Path):
         assert {"ip_cidr": ["::/0"], "action": "reject"} in rules
         assert any("location.googleapis.com" in r.get("domain", []) and r.get("action") == "reject" for r in rules)
 
-    # Android-specific fields present on Android (including AI packages and only podkop-google_ai), omitted on iOS
+    # Android-specific fields present on Android (including Play Store, AI packages and podkop-google_ai/google_play), omitted on iOS
     assert and_cfg["route"].get("override_android_vpn") is True
     assert and_cfg["inbounds"][0]["interface_name"] == "sbtun0"
-    for pkg in ("com.yazio.android", "com.openai.chatgpt", "com.anthropic.claude", "com.google.android.apps.bard"):
+    for pkg in ("com.android.vending", "com.yazio.android", "com.openai.chatgpt", "com.anthropic.claude", "com.google.android.apps.bard"):
         assert pkg in MEDIA_SELECTIVE_ANDROID_PACKAGES
     assert any(r.get("package_name") == MEDIA_SELECTIVE_ANDROID_PACKAGES and r.get("outbound") == "proxy" for r in and_cfg["route"]["rules"])
     assert any(r.get("package_name") == MEDIA_SELECTIVE_ANDROID_PACKAGES and r.get("server") == "dns-remote" for r in and_cfg["dns"]["rules"])
-    assert [rs["tag"] for rs in and_cfg["route"]["rule_set"]] == ["podkop-google_ai"]
-    assert and_cfg["route"]["rule_set"][0]["http_client"] == "proxy-http"
-    assert {"rule_set": ["podkop-google_ai"], "action": "route", "server": "dns-remote"} in and_cfg["dns"]["rules"]
-    assert {"rule_set": ["podkop-google_ai"], "action": "route", "outbound": "proxy"} in and_cfg["route"]["rules"]
+    assert [rs["tag"] for rs in and_cfg["route"]["rule_set"]] == ["podkop-google_ai", "podkop-google_play"]
+    assert all(rs["http_client"] == "proxy-http" for rs in and_cfg["route"]["rule_set"])
+    assert {"rule_set": ["podkop-google_ai", "podkop-google_play"], "action": "route", "server": "dns-remote"} in and_cfg["dns"]["rules"]
+    assert {"rule_set": ["podkop-google_ai", "podkop-google_play"], "action": "route", "outbound": "proxy"} in and_cfg["route"]["rules"]
     assert "russia_inside" not in json.dumps(and_cfg)
 
     ios_serialized = json.dumps(ios_cfg)
@@ -691,8 +698,14 @@ def test_ai_user_linux_profile_and_bundle_invariants(tmp_path: Path):
     assert sorted(p.name for p in user_dir.iterdir()) == [
         "bundle-manifest.json",
         "linux-ai-user.json",
+        "macos-ai-user.json",
     ]
     assert not (user_dir / "links.txt").exists()
+
+    macos_cfg = json.loads((user_dir / "macos-ai-user.json").read_text(encoding="utf-8"))
+    macos_tun = next(i for i in macos_cfg["inbounds"] if i["type"] == "tun")
+    assert "interface_name" not in macos_tun
+    assert macos_cfg["experimental"]["cache_file"]["path"] == "cache.db"
     assert res["profile_version"] == CLIENT_PROFILE_VERSION
     assert res["singbox_min_version"] == SINGBOX_TARGET_MIN_VERSION
     assert len(res["profile_sha256"]) == 64
@@ -700,7 +713,7 @@ def test_ai_user_linux_profile_and_bundle_invariants(tmp_path: Path):
     manifest = json.loads((user_dir / "bundle-manifest.json").read_text())
     assert manifest["profile_role"] == "ai-user"
     assert manifest["user"] == "worknode"
-    assert list(manifest["files"].keys()) == ["linux-ai-user.json"]
+    assert list(manifest["files"].keys()) == ["linux-ai-user.json", "macos-ai-user.json"]
 
     cfg = json.loads((user_dir / "linux-ai-user.json").read_text())
     direct_cfg = build_ai_user_profile(
@@ -826,3 +839,57 @@ def test_ai_user_linux_profile_and_bundle_invariants(tmp_path: Path):
         "gvt2.com",
     ):
         assert required_dom in ai_set, required_dom
+
+
+def test_media_router_openwrt_bundle_and_macos_ai_owner_profiles(tmp_path: Path):
+    _, pub = generate_reality_keypair()
+    sid = generate_short_id()
+    uid = "66666666-6666-4666-8666-666666666666"
+
+    # 1. media-router generates OpenWrt podkop outbound + tproxy sing-box only
+    router_res = write_user_bundle(
+        tmp_path,
+        username="mather",
+        profile="media-router",
+        domain="mos.bridge.net",
+        user_uuid=uid,
+        reality_public_key=pub,
+        reality_short_id=sid,
+        server_host="192.0.2.10",
+    )
+    router_dir = router_res["bundle_dir"]
+    assert sorted(p.name for p in router_dir.iterdir()) == [
+        "bundle-manifest.json",
+        "openwrt-outbound.json",
+        "openwrt-singbox.json",
+    ]
+    assert not (router_dir / "links.txt").exists()
+
+    ob_cfg = json.loads((router_dir / "openwrt-outbound.json").read_text(encoding="utf-8"))
+    assert ob_cfg["outbounds"][0]["type"] == "vless"
+    assert ob_cfg["outbounds"][0]["tls"]["utls"]["fingerprint"] == "firefox"
+
+    sb_cfg = json.loads((router_dir / "openwrt-singbox.json").read_text(encoding="utf-8"))
+    assert [i["type"] for i in sb_cfg["inbounds"]] == ["tproxy"]
+    assert sb_cfg["route"]["final"] == "direct"
+    assert sb_cfg["dns"]["final"] == "dns-local"
+    assert not any(o.get("type") == "urltest" for o in sb_cfg["outbounds"])
+
+    # 2. ai-owner includes macos-singbox.json and macos-singbox-selective.json
+    owner_res = write_user_bundle(
+        tmp_path,
+        username="owner",
+        profile="ai-owner",
+        domain="mos.bridge.net",
+        user_uuid=uid,
+        reality_public_key=pub,
+        reality_short_id=sid,
+        server_host="192.0.2.10",
+    )
+    owner_dir = owner_res["bundle_dir"]
+    for fname in ("macos-singbox.json", "macos-singbox-selective.json"):
+        m_cfg = json.loads((owner_dir / fname).read_text(encoding="utf-8"))
+        inb_types = [i["type"] for i in m_cfg["inbounds"]]
+        assert inb_types == ["tun", "mixed"]
+        assert "interface_name" not in m_cfg["inbounds"][0]
+        assert "override_android_vpn" not in m_cfg["route"]

@@ -29,6 +29,9 @@ from typing import Any, Callable, Mapping
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "marzneshin-watch"
 DEFAULT_SNAPSHOT_PATH = DEFAULT_CACHE_DIR / "snapshot.json"
 DEFAULT_LOCK_PATH = DEFAULT_CACHE_DIR / "watch.lock"
+DEFAULT_ALERT_LOG_PATH = DEFAULT_CACHE_DIR / "alerts.log"
+MAX_ALERT_LOG_ENTRIES = 20
+ALERT_LOG_MARKER = "==================== MARZNESHIN INCIDENT ===================="
 DEFAULT_SSH_CONNECT_TIMEOUT = 8
 DEFAULT_HOST_CMD_TIMEOUT = 15
 DEFAULT_BRIDGE_STATE_PATH = Path("/var/lib/marzneshin/state.json")
@@ -59,16 +62,26 @@ echo "---USERSTATS---"
 timeout 3 sudo docker exec marzneshin-xray /usr/local/bin/xray api statsquery --server=127.0.0.1:10085 -pattern "user>>>" {reset_flag} 2>&1 || echo "__STATS_UNAVAILABLE__"
 """
 
-SYSTEMD_TIMER_EXAMPLE = """# Optional Phase 2 systemd --user timer (disabled by default in Phase 1).
-# Place in ~/.config/systemd/user/marzneshin-watch.service and .timer on the ADMIN WORKSTATION ONLY
-# (NEVER on the Moscow bridge mos).
+SYSTEMD_TIMER_EXAMPLE = """# Optional Phase 2 systemd --user timer (ADMIN WORKSTATION ONLY; NEVER on mos bridge).
+# Place in:
+#   ~/.config/systemd/user/marzneshin-watch.service
+#   ~/.config/systemd/user/marzneshin-watch.timer
+# Configure nodes, alert hook, and Telegram credentials in tools/.env (chmod 600).
 #
+# --- ~/.config/systemd/user/marzneshin-watch.service ---
 # [Unit]
 # Description=Passive Marzneshin Cluster Watchdog (Phase 2)
+# Wants=network-online.target
+# After=network-online.target
 #
 # [Service]
 # Type=oneshot
-# ExecStart=/usr/bin/python3 /path/to/marzneshin/tools/cluster_watch.py --nodes mos:bridge server-de:exit --reset-stats --alert-cmd /path/to/alert.sh
+# ExecStart=/usr/bin/python3 /path/to/marzneshin/tools/cluster_watch.py --reset-stats
+# SuccessExitStatus=0 1 2
+#
+# --- ~/.config/systemd/user/marzneshin-watch.timer ---
+# [Unit]
+# Description=Run Passive Marzneshin Cluster Watchdog every 3.5h
 #
 # [Timer]
 # OnBootSec=15m
@@ -592,10 +605,90 @@ def is_running_on_bridge(state_path: Path = DEFAULT_BRIDGE_STATE_PATH) -> bool:
         return False
 
 
+def evaluate_alert_triggers(
+    assessments: list[NodeAssessment],
+    bridge_metrics: NodeMetrics | None = None,
+    thresholds: WatchThresholds | None = None,
+) -> list[str]:
+    """Return non-empty alert reasons for node anomalies, restarts, user spikes, or stats errors."""
+    cfg = thresholds or WatchThresholds()
+    reasons: list[str] = []
+    for a in assessments:
+        if a.status in ("RESTARTED", "WARN", "CRIT", "UNREACHABLE"):
+            reasons.append(f"node {a.alias}: {a.status}")
+
+    if bridge_metrics and bridge_metrics.reachable:
+        if bridge_metrics.user_stats_status not in ("ok", "skipped"):
+            reasons.append(
+                f"bridge {bridge_metrics.alias} stats: {bridge_metrics.user_stats_status}"
+            )
+        elif bridge_metrics.user_stats_status == "ok":
+            for uname, counters in sorted(bridge_metrics.user_bytes.items()):
+                total_gb = (
+                    int(counters.get("uplink", 0)) + int(counters.get("downlink", 0))
+                ) / (1024**3)
+                if total_gb >= cfg.user_warn_gb:
+                    reasons.append(
+                        f"user {uname}: {total_gb:.3f} GB (>= {cfg.user_warn_gb:.1f} GB)"
+                    )
+    return reasons
+
+
+def read_recent_incidents(
+    path: Path = DEFAULT_ALERT_LOG_PATH,
+    *,
+    limit: int | None = None,
+) -> list[str]:
+    """Read bounded sanitized incident entries from alerts.log."""
+    if not path.exists() or not path.is_file():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    entries = [chunk.strip() for chunk in raw.split(ALERT_LOG_MARKER) if chunk.strip()]
+    if limit is not None and limit > 0:
+        return entries[-limit:]
+    return entries
+
+
+def record_incident_atomic(
+    path: Path,
+    report_text: str,
+    *,
+    max_entries: int = MAX_ALERT_LOG_ENTRIES,
+) -> Path:
+    """Sanitize and atomically append an incident report, capping alerts.log to max_entries."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe_entry = sanitize_alert_text(report_text).strip()
+    existing = read_recent_incidents(path)
+    entries = (existing + [safe_entry])[-max_entries:]
+    payload = f"\n{ALERT_LOG_MARKER}\n".join(entries) + "\n"
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".alerts-", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return path
+
+
 def dispatch_alert_if_needed(
     assessments: list[NodeAssessment],
     report_text: str,
     *,
+    bridge_metrics: NodeMetrics | None = None,
+    thresholds: WatchThresholds | None = None,
     alert_cmd: str | None = None,
     bridge_state_path: Path = DEFAULT_BRIDGE_STATE_PATH,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -607,19 +700,33 @@ def dispatch_alert_if_needed(
         raise RuntimeError(
             "Zero-Emission violation: external alert dispatch is strictly prohibited on a domestic bridge node"
         )
-    has_issue = any(a.status in ("WARN", "CRIT", "UNREACHABLE") for a in assessments)
-    if not has_issue:
+    triggers = evaluate_alert_triggers(assessments, bridge_metrics, thresholds)
+    if not triggers:
         return False
     safe_payload = sanitize_alert_text(report_text)
     exec_fn = runner or subprocess.run
-    exec_fn(
-        [alert_cmd],
-        input=safe_payload,
-        text=True,
-        capture_output=True,
-        timeout=10,
-        check=False,
-    )
+    try:
+        proc = exec_fn(
+            [alert_cmd],
+            input=safe_payload,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(
+            f"[WARN] alert command failed without retry: {sanitize_alert_text(str(exc))}",
+            file=sys.stderr,
+        )
+        return False
+    if proc.returncode != 0:
+        detail = sanitize_alert_text((proc.stderr or proc.stdout or f"exit={proc.returncode}").strip())
+        print(
+            f"[WARN] alert command exited {proc.returncode} without retry: {detail}",
+            file=sys.stderr,
+        )
+        return False
     return True
 
 
@@ -662,6 +769,7 @@ def run_watch(
     *,
     snapshot_path: Path = DEFAULT_SNAPSHOT_PATH,
     lock_path: Path = DEFAULT_LOCK_PATH,
+    alert_log_path: Path | None = None,
     reset_stats: bool = False,
     auto_quarantine: bool = False,
     protected_users: set[str] | None = None,
@@ -728,15 +836,28 @@ def run_watch(
                     )
 
         report = format_report(assessments, bridge_metrics, cfg_thresholds, q_notes)
-        if alert_cmd:
-            dispatch_alert_if_needed(
-                assessments, report, alert_cmd=alert_cmd, runner=runner
+        triggers = evaluate_alert_triggers(assessments, bridge_metrics, cfg_thresholds)
+        if triggers:
+            effective_alert_log = (
+                alert_log_path
+                if alert_log_path is not None
+                else snapshot_path.parent / "alerts.log"
             )
+            record_incident_atomic(effective_alert_log, report)
+            if alert_cmd:
+                dispatch_alert_if_needed(
+                    assessments,
+                    report,
+                    bridge_metrics=bridge_metrics,
+                    thresholds=cfg_thresholds,
+                    alert_cmd=alert_cmd,
+                    runner=runner,
+                )
 
         exit_code = 0
         if any(a.status in ("CRIT", "UNREACHABLE") for a in assessments):
             exit_code = 2
-        elif any(a.status == "WARN" for a in assessments):
+        elif triggers:
             exit_code = 1
         return exit_code, report
     finally:
@@ -811,6 +932,12 @@ def main(
         help=f"Single-instance flock path (default: {DEFAULT_LOCK_PATH})",
     )
     parser.add_argument(
+        "--alert-log",
+        type=Path,
+        default=DEFAULT_ALERT_LOG_PATH,
+        help=f"Bounded local incident log path (default: {DEFAULT_ALERT_LOG_PATH})",
+    )
+    parser.add_argument(
         "--reset-stats",
         action="store_true",
         help="Pass -reset=true to bridge in-memory StatsService query",
@@ -819,6 +946,12 @@ def main(
         "--alert-cmd",
         default=None,
         help="Phase 2 opt-in executable receiving anonymized alert on stdin (overrides MARZNESHIN_ALERT_CMD / tools/.env; silent on OK; forbidden on mos)",
+    )
+    parser.add_argument(
+        "--user-warn-gb",
+        type=float,
+        default=None,
+        help=f"Per-user window traffic warning threshold in GB (overrides MARZNESHIN_USER_WARN_GB / tools/.env; default: {WatchThresholds.user_warn_gb})",
     )
     parser.add_argument(
         "--auto-quarantine",
@@ -872,14 +1005,35 @@ def main(
     else:
         alert_cmd = None
 
+    raw_user_warn = None
+    if args.user_warn_gb is not None:
+        user_warn_gb = float(args.user_warn_gb)
+    elif env_map.get("MARZNESHIN_USER_WARN_GB", "").strip():
+        raw_user_warn = env_map["MARZNESHIN_USER_WARN_GB"].strip()
+    elif file_env.get("MARZNESHIN_USER_WARN_GB", "").strip():
+        raw_user_warn = file_env["MARZNESHIN_USER_WARN_GB"].strip()
+    else:
+        user_warn_gb = WatchThresholds.user_warn_gb
+    if raw_user_warn is not None:
+        try:
+            user_warn_gb = float(raw_user_warn)
+        except ValueError:
+            parser.error(f"Invalid MARZNESHIN_USER_WARN_GB value: {raw_user_warn!r}")
+    if user_warn_gb <= 0:
+        parser.error("--user-warn-gb / MARZNESHIN_USER_WARN_GB must be > 0")
+
+    thresholds = WatchThresholds(user_warn_gb=user_warn_gb)
+
     code, report = run_watch(
         nodes,
         snapshot_path=args.snapshot,
         lock_path=args.lock_file,
+        alert_log_path=args.alert_log,
         reset_stats=bool(args.reset_stats),
         auto_quarantine=bool(args.auto_quarantine),
         protected_users=protected_users,
         alert_cmd=alert_cmd,
+        thresholds=thresholds,
     )
     print(report)
     return code

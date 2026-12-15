@@ -457,6 +457,7 @@ def test_cli_user_add_show_assign_remove_and_script_sh(tmp_path: Path, capsys):
     assert sorted(p.name for p in worknode_dir.iterdir()) == [
         "bundle-manifest.json",
         "linux-ai-user.json",
+        "macos-ai-user.json",
     ]
     assert not (worknode_dir / "links.txt").exists()
     xray_with_worknode = json.loads(xray_cfg_path.read_text(encoding="utf-8"))
@@ -782,3 +783,96 @@ def test_cli_user_refresh_preserves_uuid_and_updates_stale_bundles(tmp_path: Pat
         == 1
     )
     capsys.readouterr()
+
+
+def test_cli_user_rotate_and_router_metadata(tmp_path: Path, capsys):
+    import pytest
+    from app.cli import user_rotate
+
+    data_dir = tmp_path / "data"
+    creds_dir = tmp_path / "creds"
+    _init_sample_bridge(data_dir, creds_dir)
+    capsys.readouterr()
+    state_path = data_dir / "state.json"
+
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--credentials-dir",
+                str(creds_dir),
+                "user",
+                "add",
+                "mather",
+                "--upstream",
+                "default",
+                "--profile",
+                "media-router",
+                "--kind",
+                "router",
+                "--export-folder",
+                "routers/mather",
+                "--note",
+                "Mom OpenWrt",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    state_before = json.loads(state_path.read_text(encoding="utf-8"))
+    old_uuid = state_before["users"]["mather"]["uuid"]
+    assert state_before["users"]["mather"]["kind"] == "router"
+    assert state_before["users"]["mather"]["export_folder"] == "routers/mather"
+    ob_before = (creds_dir / "users" / "mather" / "openwrt-outbound.json").read_text(
+        encoding="utf-8"
+    )
+    assert old_uuid in ob_before
+
+    # Rollback on xray -test failure preserves old UUID and bundle
+    with pytest.raises(RuntimeError, match="xray -test failed"):
+        user_rotate(
+            state_path,
+            name="mather",
+            data_dir=data_dir,
+            credentials_dir=creds_dir,
+            xray_test_fn=lambda _p: (False, "syntax error"),
+        )
+    state_after_fail = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state_after_fail["users"]["mather"]["uuid"] == old_uuid
+    assert (
+        creds_dir / "users" / "mather" / "openwrt-outbound.json"
+    ).read_text(encoding="utf-8") == ob_before
+
+    # Successful CLI rotate updates UUID, preserves metadata, and re-renders bundle
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--credentials-dir",
+                str(creds_dir),
+                "user",
+                "rotate",
+                "mather",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    rot_out = json.loads(capsys.readouterr().out)
+    assert rot_out["status"] == "ok"
+    assert rot_out["action"] == "user-rotate"
+
+    state_after_ok = json.loads(state_path.read_text(encoding="utf-8"))
+    new_uuid = state_after_ok["users"]["mather"]["uuid"]
+    assert new_uuid != old_uuid
+    assert state_after_ok["users"]["mather"]["kind"] == "router"
+    assert state_after_ok["users"]["mather"]["export_folder"] == "routers/mather"
+    assert state_after_ok["users"]["mather"]["note"] == "Mom OpenWrt"
+    ob_after = (creds_dir / "users" / "mather" / "openwrt-outbound.json").read_text(
+        encoding="utf-8"
+    )
+    assert new_uuid in ob_after
+    assert old_uuid not in ob_after

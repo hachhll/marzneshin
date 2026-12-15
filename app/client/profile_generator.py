@@ -143,6 +143,20 @@ GOOGLE_AI_ANTIGRAVITY_DOMAIN_SUFFIXES = [
     "gvt2.com",
 ]
 
+GOOGLE_PLAY_DOMAIN_SUFFIXES = [
+    "play.google.com",
+    "play.googleapis.com",
+    "play-fe.googleapis.com",
+    "play-lh.googleusercontent.com",
+    "playatoms-pa.googleapis.com",
+    "play-games.googleusercontent.com",
+    "android.clients.google.com",
+    "android.googleapis.com",
+    "dl.google.com",
+    "dl-ssl.google.com",
+    "xn--ngstr-lra8j.com",
+]
+
 SELECTIVE_VPN_DOMAIN_SUFFIXES = _dedupe_preserve_order(
     [
         # Netflix / Streaming
@@ -169,6 +183,7 @@ SELECTIVE_VPN_DOMAIN_SUFFIXES = _dedupe_preserve_order(
         "firebaseapp.com",
         "gmail.com",
         *GOOGLE_AI_ANTIGRAVITY_DOMAIN_SUFFIXES,
+        *GOOGLE_PLAY_DOMAIN_SUFFIXES,
         # OpenAI / Anthropic / Groq / AI IDEs / Providers
         *AI_PROVIDER_DOMAIN_SUFFIXES,
         # Databricks / Okta
@@ -249,6 +264,7 @@ SELECTIVE_WINDOWS_PROCESSES = [
 SELECTIVE_ANDROID_PACKAGES = [
     "com.google.android.youtube",
     "com.google.android.apps.youtube.music",
+    "com.android.vending",
     "com.openai.chatgpt",
     "com.anthropic.claude",
     "com.google.android.apps.bard",
@@ -320,12 +336,15 @@ MEDIA_SELECTIVE_DOMAIN_SUFFIXES = _dedupe_preserve_order(
         # Blocked AI services (Antigravity / Google AI, OpenAI / Codex, Anthropic / Claude Code, Groq, etc.)
         *GOOGLE_AI_ANTIGRAVITY_DOMAIN_SUFFIXES,
         *AI_PROVIDER_DOMAIN_SUFFIXES,
+        # Google Play
+        *GOOGLE_PLAY_DOMAIN_SUFFIXES,
     ]
 )
 
 MEDIA_SELECTIVE_ANDROID_PACKAGES = [
     "com.google.android.youtube",
     "com.google.android.apps.youtube.music",
+    "com.android.vending",
     "com.instagram.android",
     "org.telegram.messenger",
     "org.telegram.messenger.web",
@@ -564,7 +583,7 @@ def build_vless_xhttp_uri(
 
 
 SUPPORTED_SINGBOX_PLATFORMS = frozenset(
-    {"windows11-throne", "android", "ios", "linux", "openwrt"}
+    {"windows11-throne", "android", "ios", "linux", "macos", "openwrt"}
 )
 
 
@@ -845,12 +864,12 @@ def _build_singbox_inbounds(platform: str) -> list[dict[str, Any]]:
         "auto_route": True,
         "strict_route": True,
     }
-    if platform != "ios":
+    if platform not in {"ios", "macos"}:
         tun_inb["interface_name"] = (
             "throne-tun" if platform == "windows11-throne" else "sbtun0"
         )
     inbounds: list[dict[str, Any]] = [tun_inb]
-    if platform in {"windows11-throne", "linux"}:
+    if platform in {"windows11-throne", "linux", "macos"}:
         inbounds.append(
             {
                 "type": "mixed",
@@ -1049,7 +1068,9 @@ def build_media_selective_profile(
         ),
         selective_cidrs=list(TELEGRAM_DC_CIDRS),
         include_podkop_rulesets=(clean_platform == "android"),
-        podkop_ruleset_names=(["google_ai"] if clean_platform == "android" else []),
+        podkop_ruleset_names=(
+            ["google_ai", "google_play"] if clean_platform == "android" else []
+        ),
     )
 
 
@@ -1059,20 +1080,31 @@ def build_ai_user_profile(
     user_uuid: str,
     reality_public_key: str,
     reality_short_id: str,
+    platform: str = "linux",
     port: int = 443,
     server_host: str | None = None,
     fingerprint: str = DEFAULT_UTLS_FINGERPRINT,
     route_exclude_address: list[str] | None = None,
-    cache_file_path: str = "/run/sing-box/cache.db",
+    cache_file_path: str | None = None,
 ) -> dict[str, Any]:
-    """Generate hardened Linux sing-box (>= 1.14) Selective TUN + mixed-in profile for ai-user."""
+    """Generate hardened Linux/macOS sing-box (>= 1.14) Selective TUN + mixed-in profile for ai-user."""
+    clean_platform = (platform or "linux").strip().lower()
+    if clean_platform not in {"linux", "macos"}:
+        raise ValueError(
+            f"ai-user profile supports 'linux' or 'macos' (got '{platform}')"
+        )
+    resolved_cache_path = (
+        cache_file_path
+        if cache_file_path is not None
+        else ("cache.db" if clean_platform == "macos" else "/run/sing-box/cache.db")
+    )
     profile = build_singbox_profile(
         domain=domain,
         user_uuid=user_uuid,
         reality_public_key=reality_public_key,
         reality_short_id=reality_short_id,
         include_xhttp_backup=False,
-        platform="linux",
+        platform=clean_platform,
         port=port,
         ipv6_egress_enabled=False,
         server_host=server_host,
@@ -1084,7 +1116,7 @@ def build_ai_user_profile(
         include_podkop_rulesets=True,
     )
     profile["log"] = {"level": "warn"}
-    profile["experimental"]["cache_file"]["path"] = cache_file_path
+    profile["experimental"]["cache_file"]["path"] = resolved_cache_path
 
     excludes = list(
         AI_USER_ROUTE_EXCLUDE_ADDRESSES
@@ -1118,6 +1150,37 @@ def build_ai_user_profile(
         },
     )
     return profile
+
+
+def build_media_router_singbox_profile(
+    *,
+    domain: str,
+    user_uuid: str,
+    reality_public_key: str,
+    reality_short_id: str,
+    port: int = 443,
+    server_host: str | None = None,
+    fingerprint: str = DEFAULT_UTLS_FINGERPRINT,
+) -> dict[str, Any]:
+    """Generate router-safe OpenWrt tproxy sing-box (>= 1.14) Media-Selective JSON."""
+    return build_singbox_profile(
+        domain=domain,
+        user_uuid=user_uuid,
+        reality_public_key=reality_public_key,
+        reality_short_id=reality_short_id,
+        include_xhttp_backup=False,
+        platform="openwrt",
+        port=port,
+        ipv6_egress_enabled=False,
+        server_host=server_host,
+        fingerprint=fingerprint,
+        routing_mode="selective",
+        selective_domains=list(MEDIA_SELECTIVE_DOMAIN_SUFFIXES),
+        selective_apps=[],
+        selective_cidrs=list(TELEGRAM_DC_CIDRS),
+        include_podkop_rulesets=False,
+        podkop_ruleset_names=[],
+    )
 
 
 def build_openwrt_outbound_profile(
@@ -1429,6 +1492,8 @@ def write_client_bundle(
         ("ios_selective", "ios-singbox-selective.json", "ios", "selective"),
         ("linux", "linux-singbox.json", "linux", "full"),
         ("linux_selective", "linux-singbox-selective.json", "linux", "selective"),
+        ("macos", "macos-singbox.json", "macos", "full"),
+        ("macos_selective", "macos-singbox-selective.json", "macos", "selective"),
         ("openwrt_singbox", "openwrt-singbox.json", "openwrt", "selective"),
     )
     paths: dict[str, Path] = {}
@@ -1509,9 +1574,9 @@ def write_user_bundle(
 ) -> dict[str, Any]:
     """Write isolated per-user role-scoped client profiles under users/<username>/."""
     clean_profile = (profile or "").strip().lower()
-    if clean_profile not in {"ai-owner", "ai-user", "media-selective"}:
+    if clean_profile not in {"ai-owner", "ai-user", "media-selective", "media-router"}:
         raise ValueError(
-            f"Unsupported profile '{profile}': expected 'ai-owner', 'ai-user', or 'media-selective'"
+            f"Unsupported profile '{profile}': expected 'ai-owner', 'ai-user', 'media-selective', or 'media-router'"
         )
     user_dir = Path(credentials_dir) / "users" / username
     user_dir.mkdir(parents=True, exist_ok=True)
@@ -1553,6 +1618,9 @@ def write_user_bundle(
         "linux-singbox.json",
         "linux-singbox-selective.json",
         "linux-ai-user.json",
+        "macos-singbox.json",
+        "macos-singbox-selective.json",
+        "macos-ai-user.json",
         "openwrt-singbox.json",
         "openwrt-outbound.json",
         "android-media-selective.json",
@@ -1563,7 +1631,25 @@ def write_user_bundle(
 
     paths: dict[str, Path] = {}
     if clean_profile == "ai-user":
-        cfg = build_ai_user_profile(
+        for key, filename, ai_platform in (
+            ("linux_ai_user", "linux-ai-user.json", "linux"),
+            ("macos_ai_user", "macos-ai-user.json", "macos"),
+        ):
+            cfg = build_ai_user_profile(
+                domain=domain,
+                user_uuid=user_uuid,
+                reality_public_key=reality_public_key,
+                reality_short_id=reality_short_id,
+                platform=ai_platform,
+                port=port,
+                server_host=server_host,
+                fingerprint=clean_fp,
+            )
+            p = user_dir / filename
+            p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            paths[key] = p
+    elif clean_profile == "media-router":
+        openwrt_ob_cfg = build_openwrt_outbound_profile(
             domain=domain,
             user_uuid=user_uuid,
             reality_public_key=reality_public_key,
@@ -1572,9 +1658,26 @@ def write_user_bundle(
             server_host=server_host,
             fingerprint=clean_fp,
         )
-        p = user_dir / "linux-ai-user.json"
-        p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        paths["linux_ai_user"] = p
+        openwrt_ob_path = user_dir / "openwrt-outbound.json"
+        openwrt_ob_path.write_text(
+            json.dumps(openwrt_ob_cfg, indent=2) + "\n", encoding="utf-8"
+        )
+        paths["openwrt_outbound"] = openwrt_ob_path
+
+        openwrt_sb_cfg = build_media_router_singbox_profile(
+            domain=domain,
+            user_uuid=user_uuid,
+            reality_public_key=reality_public_key,
+            reality_short_id=reality_short_id,
+            port=port,
+            server_host=server_host,
+            fingerprint=clean_fp,
+        )
+        openwrt_sb_path = user_dir / "openwrt-singbox.json"
+        openwrt_sb_path.write_text(
+            json.dumps(openwrt_sb_cfg, indent=2) + "\n", encoding="utf-8"
+        )
+        paths["openwrt_singbox"] = openwrt_sb_path
     else:
         # Strictly mobile-only Media-Selective bundle: NO links.txt, NO desktop/router files.
         for key, filename, mob_platform in (

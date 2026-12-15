@@ -1,25 +1,31 @@
-# Zero-Surface VLESS Self-Reality Appliance & Cascade Bridge
+# Zero-Surface VLESS Self-Reality Appliance & Multi-Exit Cascade Bridge
 
-Автономный однопользовательский комплекс **VLESS (XTLS-RPRX-Vision + Reality)** с локальным **Nginx Self-Reality / Zero-Loop Gateway**, поддержкой каскадного моста **Москва (`REG.RU`) $\rightarrow$ Франкфурт (`server-ai`)** и пассивной самодиагностикой **Zero-Emission** против детектирования ТСПУ.
+Автономный кластер **VLESS (XTLS-RPRX-Vision + Reality)** с локальным **Nginx Self-Reality / Zero-Loop Gateway**, многовыходным каскадным мостом **Москва (`mos`) $\rightarrow$ Зарубежные выходы (`exit-ai` + `exit-media-*`)**, консолью управления `vpn-admin` и пассивным мониторингом **Zero-Emission** с Telegram-алертами против детектирования ТСПУ.
 
-> Актуальный контекст инфраструктуры и договорённостей: [HANDOVER_CONTEXT_2026-11-16.md](./HANDOVER_CONTEXT_2026-11-16.md).  
-> Чеклист рисков ТСПУ и план их устранения: [RISK_TRACKING_AND_MITIGATION.md](./RISK_TRACKING_AND_MITIGATION.md).
+**Ключевая документация проекта:**
+- Правила безопасности и технические инварианты: [AGENTS.md](./AGENTS.md)
+- Требования к клиентским профилям `sing-box` (6 ОС): [SINGBOX_CLIENT_REQUIREMENTS.md](./SINGBOX_CLIENT_REQUIREMENTS.md)
+- Пользовательская инструкция по установке клиентов: [docs/CLIENT_SETUP_GUIDE.md](./docs/CLIENT_SETUP_GUIDE.md)
+- Архив RCA и исследований DPI: [docs/archive/](./docs/archive/) ([HANDOVER_CONTEXT_2026-11-16.md](./docs/archive/HANDOVER_CONTEXT_2026-11-16.md), [RISK_TRACKING_AND_MITIGATION.md](./docs/archive/RISK_TRACKING_AND_MITIGATION.md))
 
 ---
 
-## Архитектура безопасности (Anti-TSPU)
+## Архитектура безопасности (Anti-TSPU & AI Isolation)
 
 1. **Zero-Surface (нулевая веб-поверхность)**:
    - Полностью отсутствуют веб-панель управления, FastAPI, SQLite, `/api/*`, `/sub/*`, `/dashboard/*`.
-   - Всё управление выполняется исключительно по SSH через `./script.sh`.
+   - Всё управление выполняется исключительно по SSH (`22222/tcp`, только ключи, пользователь `stealth`) через `./script.sh` или локальную консоль `vpn-admin`.
 2. **Zero-Loop защита от активного зондирования на мосту в РФ (`--bridge`)**:
    - На московском сервере `dest` в Xray Reality направлен строго на локальный loopback `127.0.0.1:8443` (`marzneshin-nginx` с нейтральным `CN=localhost` и закрытием `444`), а **не** на внешний сайт.
    - Любое активное зондирование `<IP_МОСКВЫ>:443` со стороны ТСПУ замыкается внутри `127.0.0.1` и **не порождает ни одного исходящего пакета** с сетевого интерфейса российского сервера.
-3. **Fail-Closed маршрутизация и защита от тайминг-корреляции**:
-   - На московском сервере в `outbounds` присутствуют только `proxy` (`vless` Reality к числовому IPv4 `<IP_ФРАНКФУРТА>:443`, `uTLS=firefox`, `flow: "xtls-rprx-vision"`) и `block` (`blackhole`).
-   - Выход `direct` (`freedom`) на мосту полностью отсутствует — утечка клиентского трафика или DNS в РФ физически невозможна.
+3. **Fail-Closed многовыходная маршрутизация и защита AI-аккаунтов**:
+   - На московском мосту `routing.domainStrategy = "AsIs"`, выход `direct` (`freedom`) полностью отсутствует — утечка клиентского трафика или DNS в РФ физически невозможна.
+   - Каждый пользователь статически привязан к одному `upstream` (`UUID -> exit`, без балансировки и IP-флаппинга): плечо `mos -> Exit` работает через `VLESS + XHTTP + Reality + xmux` (с ограниченным `hMaxReusableSecs`) либо `Vision` (`uTLS=firefox`, `tcpMptcp: false`).
+   - Изолированный выход **`ai-isolated`** (`exit-ai`) отделён от **`media`**-выходов (`exit-media-*`) и не допускает размещения профилей `media-selective` / `media-router`.
+   - На зарубежных Exit-узлах работает серверный `blackhole` для российских назначений (`domain:ru`, `domain:su`, `domain:xn--p1ai`, `geoip:ru` $\rightarrow$ `block`) без WARP, Tor и WireGuard.
 4. **Zero-Emission установка и самодиагностика**:
-   - В режиме `--bridge` установщик и `./script.sh self-test` **не отправляют ни одного пакета во внешнюю сеть** (ни `curl` к `ipify`/`youtube`, ни `dig`, ни пробных подключений к Франкфурту). Свой публичный IPv4 мост определяет локально из таблицы маршрутизации ядра (`ip -4 route get 1.1.1.1`).
+   - В режиме `--bridge` установщик и `./script.sh self-test` **не отправляют ни одного пакета во внешнюю сеть** (ни `curl`, ни `dig`, ни пробных подключений к Exit-узлам). Свой публичный IPv4 мост определяет локально из таблицы маршрутизации ядра (`ip -4 route get 1.1.1.1`).
+   - Обновление Docker-образов на `mos` выполняется сборкой на зарубежном Exit-узле и передачей через `docker save | gzip | ssh mos 'gunzip | sudo docker load'`.
 
 ---
 
@@ -27,7 +33,7 @@
 
 ### Этап 1. Настройка DNS (выполняется первым делом)
 
-Домен нужен **обязательно для выходного сервера за рубежом (`<IP_ФРАНКФУРТА>`)**, а для долгоживущего моста в РФ рекомендуется выделить отдельный независимый домен (`--bridge-sni <ДОМЕН_МОСТА> --bridge-acme`, см. [RISK_TRACKING_AND_MITIGATION.md](./RISK_TRACKING_AND_MITIGATION.md)).
+Домен нужен **обязательно для выходного сервера за рубежом (`<IP_ФРАНКФУРТА>`)**, а для долгоживущего моста в РФ рекомендуется выделить отдельный независимый домен (`--bridge-sni <ДОМЕН_МОСТА> --bridge-acme`, см. [docs/archive/RISK_TRACKING_AND_MITIGATION.md](./docs/archive/RISK_TRACKING_AND_MITIGATION.md)).
 
 1. Откройте панель управления DNS вашего домена (например, `example.com`).
 2. Создайте (или обновите) **прямую `A`-запись**:
@@ -158,18 +164,14 @@ scp /tmp/appliance.tar.gz root@<IP_МОСКВЫ>:/root/appliance.tar.gz
    - Откроет в `UFW` **только `22222/tcp` (SSH) и `443/tcp` (VLESS Reality)**.
    - Выведет в терминал QR-код и ссылку `vless://...@<IP_МОСКВЫ>:443?...` и сохранит клиентские конфиги в `/root/vpn-credentials/`.
 
-4. **Подключайтесь к серверу далее под `stealth` на порт `22222` и скачайте профили**:
-   На своём рабочем компьютере выполните:
-   ```bash
-   ssh -p 22222 stealth@<IP_МОСКВЫ> "cd /opt/marzneshin && sudo ./script.sh self-test"
-   ssh -p 22222 stealth@<IP_МОСКВЫ> "sudo cp -r /root/vpn-credentials /tmp/vpn-creds && sudo chown -R stealth:stealth /tmp/vpn-creds"
-   scp -P 22222 stealth@<IP_МОСКВЫ>:/tmp/vpn-creds/* ~/Downloads/
-   ssh -p 22222 stealth@<IP_МОСКВЫ> "rm -rf /tmp/vpn-creds"
-   ```
-   - `throne-windows11.json` / `throne-windows11-selective.json` — профили для **Throne / Sing-box на Windows 11** (`Full Tunnel` и `Selective` со списками `podkop` / процессов; требования см. в [SINGBOX_CLIENT_REQUIREMENTS.md](./SINGBOX_CLIENT_REQUIREMENTS.md)).
-   - `android-singbox.json` / `android-singbox-selective.json` — профили для **официального Sing-box на Android** (`1.14+`/`1.15+`: `Full Tunnel` и `Selective` со списками `podkop` и прямым обходом для РФ-сервисов/SMS/FCM; либо отсканируйте QR-код в `v2rayNG`).
-   - `xray-client.json` — клиентский конфиг для Xray.
-   - `links.txt` — текстовый файл со ссылкой `vless://`.
+4. **Подключайтесь к серверу далее под `stealth` на порт `22222` и выгружайте профили через `vpn-admin`**:
+   После добавления алиаса в `~/.ssh/config` предпочтительно забирать клиентские бандлы через интерактивную консоль `vpn-admin` (пункт `[8] Sync all -> local` — потоковая выгрузка по SSH в `~/vpn-distrib/` с правами `0700/0600` и автогенерацией `README.md`, без временных копий в `/tmp`).
+
+   Генерируемые профили (подробная матрица в [SINGBOX_CLIENT_REQUIREMENTS.md](./SINGBOX_CLIENT_REQUIREMENTS.md)):
+   - **`ai-owner` (6 ОС):** `android-singbox*.json`, `ios-singbox*.json`, `throne-windows11*.json`, `macos-singbox*.json`, `linux-singbox*.json`, `openwrt-outbound.json`, `openwrt-singbox.json`, `xray-client.json`, `links.txt`, `bundle-manifest.json`.
+   - **`ai-user` (AI/Dev):** `linux-ai-user.json`, `macos-ai-user.json`, `bundle-manifest.json` (без `links.txt`).
+   - **`media-selective` (mobile-only):** `android-media-selective.json`, `ios-media-selective.json`, `bundle-manifest.json` (без `links.txt`).
+   - **`media-router` (OpenWrt на `media`-выходе):** `openwrt-outbound.json`, `openwrt-singbox.json`, `bundle-manifest.json` (без `links.txt`).
 
 ---
 
@@ -197,11 +199,14 @@ scp /tmp/appliance.tar.gz root@<IP_МОСКВЫ>:/root/appliance.tar.gz
 | :--- | :--- |
 | `sudo ./script.sh status` | Показать текущую ссылку `vless://`, QR-код, топологию и пути к профилям в `/root/vpn-credentials/` (без перезаписи конфигов и без перезапуска сервисов). |
 | `sudo ./script.sh self-test` | **100% пассивная Zero-Emission самодиагностика**: проверяет локальные конфиги Xray/Nginx, отсутствие лишних открытых портов в `/proc/net/tcp*` и отсутствие запрещённых процессов (`wg`, `warp`, `tor`) **без отправки пакетов в сеть**. |
-| `sudo ./script.sh self-test --active-probe` | Активная проверка TLS 1.3 и репутации IP для Google/OpenAI/Anthropic *(выполняется только на выходном узле во Франкфурте; на мосту автоматически игнорируется)*. |
-| `sudo ./script.sh rotate` | Сгенерировать новый `UUID`, ключи Reality и `shortId`, обновить файлы в `/root/vpn-credentials/` и перезапустить `marzneshin-xray`. |
+| `sudo ./script.sh self-test --active-probe` | Активная проверка TLS 1.3 и репутации IP для Google/OpenAI/Anthropic *(выполняется только на выходном узле за рубежом; на мосту автоматически игнорируется)*. |
+| `sudo ./script.sh upstream <add\|list\|remove\|migrate> ...` | Управление зарубежными Exit-узлами на мосту `mos` (`ai-isolated` / `media`), просмотр привязок и массовая миграция пользователей между выходами. |
+| `sudo ./script.sh user <add\|list\|show\|assign\|disable\|enable\|refresh\|rotate\|remove> ...` | Полный жизненный цикл аккаунтов/роутеров на мосту (`--profile`, `--kind`, `--export-folder`, обратимый карантин `disable/enable`, перегенерация бандла `refresh`, ротация UUID `rotate` с пре-флайт проверкой `xray run -test` и откатом). |
+| `sudo ./script.sh stats [--reset]` | Локальный опрос loopback `StatsService` (`127.0.0.1:10085`, таймаут `3s`, `0` логов на диск) на `mos` с опциональным сбросом in-memory счётчиков трафика. |
+| `sudo ./script.sh rotate` | Сгенерировать новый `UUID`, ключи Reality и `shortId` для узла, обновить файлы в `/root/vpn-credentials/` и перезапустить `marzneshin-xray`. |
 | `sudo ./script.sh decoy <preset\|url>` | Сменить сайт-прикрытие на выходном узле (`corporate`, `blog`, `coming_soon` или `https://...`). |
 | `sudo ./script.sh xhttp <on\|off>` | Включить или выключить резервный транспорт `VLESS + XHTTP + TLS` через Nginx на выходном узле. |
-| `sudo ./script.sh bridge-transport <vision\|xhttp> [--path <64-hex>] ...` | Переключить магистраль московского моста между `XHTTP + Reality + xmux` и `Vision` (и при необходимости обновить IP/ключи Exit-узла). |
+| `sudo ./script.sh bridge-transport <vision\|xhttp> [--upstream <name>] [--path <64-hex>] ...` | Переключить магистраль московского моста между `XHTTP + Reality + xmux` и `Vision` (и при необходимости обновить IP/ключи Exit-узла). |
 
 ---
 
@@ -225,37 +230,126 @@ scp /tmp/appliance.tar.gz root@<IP_МОСКВЫ>:/root/appliance.tar.gz
 .venv/bin/python -m pytest tests/ -v
 ```
 
-Ключевые зафиксированные проверки:
-- [test_cascade_e2e.py](./tests/test_cascade_e2e.py) — пересобирает образ из `Dockerfile` и в изолированной локальной цепочке (`sing-box -> Bridge -> Exit + Nginx`) проверяет реальный Reality-хендшейк (`hs.c.isHandshakeComplete.Load(): true`). Если новая версия `Xray` несовместима с `sing-box`, тест упадёт до выкладки на серверы.
-- [test_client_profiles.py](./tests/test_client_profiles.py) — проверяет инварианты генерации всех клиентских JSON (`Full Tunnel` и `Selective` для Windows 11 Throne `1.13+` и Android `sing-box 1.14+/1.15+`), правила `podkop`, блокировку телеметрии/IPv6/QUIC/STUN и отсутствие устаревших полей (`stack`, `store_rdrc`).
-- [test_xray_config.py](./tests/test_xray_config.py) — проверяет инварианты моста (`AsIs` без утечки DNS в РФ, `Zero-Loop`, `tcpMptcp: false`, отсутствие `freedom`).
+Ключевые зафиксированные проверки (всего 73 автотеста):
+- [test_cascade_e2e.py](./tests/test_cascade_e2e.py) — пересобирает образ из `Dockerfile` и в изолированной локальной цепочке (`sing-box -> Bridge -> Exit + Nginx`) проверяет реальный Reality-хендшейк (`hs.c.isHandshakeComplete.Load(): true`), многовыходную маршрутизацию и серверный RU-blackhole.
+- [test_client_profiles.py](./tests/test_client_profiles.py) — проверяет инварианты всех клиентских JSON (Android, iOS, Windows 11 Throne, macOS, Linux, OpenWrt; `ai-owner`, `ai-user`, `media-selective`, `media-router`), правила `podkop`, блокировку телеметрии/IPv6/QUIC/STUN/`HTTPS`-DNS и отсутствие устаревших полей (`stack`, `store_rdrc`).
+- [test_xray_config.py](./tests/test_xray_config.py), [test_bridge_state.py](./tests/test_bridge_state.py), [test_cli_cluster.py](./tests/test_cli_cluster.py) — проверяют инварианты моста (`AsIs`, `Zero-Loop`, `tcpMptcp: false`, отсутствие `freedom`), изоляцию `ai-isolated` vs `media`, `user refresh`/`rotate` и атомарные откаты.
+- [test_passive_cluster_watchdog.py](./tests/test_passive_cluster_watchdog.py), [test_alert_telegram.py](./tests/test_alert_telegram.py), [test_vpn_admin.py](./tests/test_vpn_admin.py) — проверяют пассивный мониторинг, триггеры алертов, ограниченный `alerts.log`, stdlib Telegram-хук (скрытие токена, `0` ретраев, запрет на `mos`) и консоль `vpn_admin.py`.
 
 
 ---
 
-## Пассивный мониторинг кластера (`tools/cluster_watch.py`)
+## Утилиты рабочей станции (`vpn-admin`, `cluster-watch`, `alert-telegram`)
 
-Для безопасной проверки состояния связки `Клиент -> Мост (mos) -> Выходы (exit-*)` без пингов, прозвонов и дисковых логов используется локальный SSH-скрипт [`tools/cluster_watch.py`](./tools/cluster_watch.py).
+Все утилиты рабочей станции написаны на **чистом Python stdlib** (без сторонних `pip`-зависимостей), делят один локальный gitignored конфиг `.env` (`chmod 600`, шаблон — [`tools/.env.example`](./tools/.env.example)) и полностью соблюдают **Zero-Emission** на `mos`.
 
-- **Zero-Emission на `mos`:** все SSH-опросы инициируются строго с рабочей станции администратора; на серверах не пишется **0 байт на диск** (снимок предыдущих значений атомарно перезаписывается локально в `~/.cache/marzneshin-watch/snapshot.json`).
-- **In-memory статистика по пользователям (только на мосту):** на `mos` включён loopback-only `StatsService` (`127.0.0.1:10085`, `statsUserUplink`/`statsUserDownlink` в RAM, `< 100 КБ` на 20 пользователей, `log.access/error/loglevel = "none"`). На немецких выходах `StatsService` запрещён.
-- **Защита от зависаний и штормов:** блокировка `flock` от наложения запусков, `ConnectTimeout=8s`, таймаут команды `15s`, loopback gRPC `3s`, **0 циклов ретраев** (при недоступности — сразу `[UNREACHABLE]`).
+### Интерактивная консоль управления (`tools/vpn_admin.py` / `vpn-admin`)
 
-### Ручной запуск (Этап 1 — 100% read-only)
+Унифицирует управление аккаунтами и роутерами (`add`, `disable`, `enable`, `assign`, `refresh`, `rotate`, `remove`), потоковый экспорт бандлов по SSH в `~/vpn-distrib/` (`owner/`, `fam/<user>/`, `routers/<user>/`, `ai-users/<user>/`, права `0700/0600`, автогенерация `README.md`), миграцию `upstream` и пассивную диагностику:
+
+- `[1] Add user/device` — мастер добавления с фильтрацией профилей по роли `upstream` (`ai-isolated` / `media`) и автоматической выгрузкой в `~/vpn-distrib/`.
+- `[2] Disable` / `[3] Enable` — обратимый карантин (для защищённых аккаунтов из `MARZNESHIN_PROTECT_USERS` + `owner` требуется ввести имя целиком).
+- `[4] Assign upstream` / `[5] Refresh bundle` / `[6] Remove` / `[7] Show details` / `[8] Sync all -> local` / `[9] Rotate UUID` / `[10] Upstreams / Migrate`.
+- `[11] Diagnostics`:
+  1. `Passive cluster watch (read-only, no reset)` — ручной просмотр без сброса (не ломает окна таймера).
+  2. `Passive cluster watch (--reset-stats)` — ручной опрос со сбросом in-memory счётчиков `StatsService` на `mos`.
+  3. `Remote passive self-test` — пассивная проверка `sudo ./script.sh self-test` на выбранном узле.
+  4. `View recent alerts (alerts.log)` — просмотр последних записей из `~/.cache/marzneshin-watch/alerts.log`.
+  5. `Test Telegram alert hook (--test)` — разовая проверка доставки уведомления в Telegram.
 
 ```bash
-# Базовая пассивная проверка mos + server-de (дельты nstat, контейнеры, RAM, in-memory трафик)
-python3 tools/cluster_watch.py
+# После автономной установки (см. ниже) — глобально из любой директории:
+vpn-admin
+vpn-admin --dry-run
 
-# Проверка со сбросом счётчиков трафика в RAM (удобно при запуске раз в 3-4 часа)
-python3 tools/cluster_watch.py --reset-stats
-
-# Проверка нескольких зарубежных выходов
-python3 tools/cluster_watch.py --nodes mos:bridge server-de:exit exit-ai:exit exit-media-2:exit --reset-stats
-
-# Показать пример systemd --user таймера на будущее (Этап 2, ничего не устанавливает)
-python3 tools/cluster_watch.py --print-systemd-example
+# Либо напрямую из репозитория разработки:
+python3 tools/vpn_admin.py
 ```
+
+### Пассивный мониторинг кластера (`tools/cluster_watch.py` / `cluster-watch`)
+
+Безопасная проверка связки `Клиент -> Мост (mos) -> Выходы (exit-*)` без пингов, прозвонов и дисковых логов на серверах:
+
+- **Zero-Emission на `mos`:** все SSH-опросы инициируются строго с рабочей станции; на серверах пишется **0 байт на диск** (снимок предыдущих значений хранится локально в `~/.cache/marzneshin-watch/snapshot.json`).
+- **In-memory статистика (только на мосту):** loopback-only `StatsService` (`127.0.0.1:10085`, `statsUserUplink`/`statsUserDownlink` в RAM, `< 100 КБ` на 20 пользователей, `log.access/error/loglevel = "none"`). На зарубежных выходах `StatsService` запрещён.
+- **Анти-шторм:** `flock`-блокировка (`watch.lock`), `ConnectTimeout=8s`, таймаут команды `15s`, gRPC `3s`, **0 циклов ретраев** (при недоступности — сразу `[UNREACHABLE]`).
+- **Триггеры тревоги и коды возврата (silent-on-OK):**
+  - Код `0` — все узлы `[OK]`, `StatsService` доступен, трафик всех пользователей ниже `MARZNESHIN_USER_WARN_GB` (тишина: в `alerts.log` и Telegram ничего не уходит).
+  - Код `1` — узел `WARN` или неожиданный `RESTARTED`, трафик любого пользователя `>= MARZNESHIN_USER_WARN_GB` (по умолчанию `15.0 GB`) либо сбой `StatsService`.
+  - Код `2` — узел `CRIT` или `UNREACHABLE`.
+- **Сохранность данных до сброса:** при любой тревоге очищенный от IPv4/UUID отчёт **сначала** атомарно записывается в ограниченный `~/.cache/marzneshin-watch/alerts.log` (хранит последние 20 инцидентов, `chmod 600`), и только затем вызывается `MARZNESHIN_ALERT_CMD` ([`tools/alert_telegram.py`](./tools/alert_telegram.py): таймаут `10s`, `0` ретраев, обрезка `4096` символов, токен вырезается из любых ошибок, аппаратный запрет запуска на `mos`).
+
+```bash
+# Разовая read-only проверка (рекомендуется для ручного контроля при активном таймере)
+cluster-watch
+# или из репо: python3 tools/cluster_watch.py
+
+# Разовая проверка со сбросом счётчиков трафика в RAM
+cluster-watch --reset-stats
+
+# Проверка доставки Telegram-уведомлений
+alert-telegram --test
+
+# Показать готовый шаблон systemd --user таймера (ничего не устанавливает)
+cluster-watch --print-systemd-example
+```
+
+### Автономная глобальная установка на рабочей станции (вне папки разработки)
+
+Чтобы рабочие утилиты и `systemd --user` таймер жили независимо от git-репозитория `~/Development/marzneshin` (не ломались при переключении веток или удалении папки разработки), устанавливайте их в `~/.local/lib/marzneshin/tools/` с глобальными командами в `~/.local/bin/` (без `sudo`):
+
+1. **Первичная автономная установка:**
+   ```bash
+   mkdir -p ~/.local/lib/marzneshin/tools ~/.local/bin
+   chmod 700 ~/.local/lib/marzneshin ~/.local/lib/marzneshin/tools
+   touch ~/.local/lib/marzneshin/tools/__init__.py && chmod 600 ~/.local/lib/marzneshin/tools/__init__.py
+
+   cp ~/Development/marzneshin/tools/{cluster_watch,alert_telegram,vpn_admin}.py ~/.local/lib/marzneshin/tools/
+   chmod 700 ~/.local/lib/marzneshin/tools/*.py
+
+   cp ~/Development/marzneshin/tools/.env.example ~/.local/lib/marzneshin/tools/.env
+   chmod 600 ~/.local/lib/marzneshin/tools/.env
+
+   ln -sf ~/.local/lib/marzneshin/tools/vpn_admin.py ~/.local/bin/vpn-admin
+   ln -sf ~/.local/lib/marzneshin/tools/cluster_watch.py ~/.local/bin/cluster-watch
+   ln -sf ~/.local/lib/marzneshin/tools/alert_telegram.py ~/.local/bin/alert-telegram
+   ```
+2. **Заполните `~/.local/lib/marzneshin/tools/.env` (`chmod 600`, вне Git):**
+   ```bash
+   MARZNESHIN_WATCH_NODES="mos:bridge server-de:exit"
+   MARZNESHIN_PROTECT_USERS="owner"
+   MARZNESHIN_EXPORT_DIR=~/vpn-distrib
+   MARZNESHIN_USER_WARN_GB=15.0
+   MARZNESHIN_ALERT_CMD="/home/<ваш_пользователь>/.local/bin/alert-telegram"
+   MARZNESHIN_TG_BOT_TOKEN="<токен_бота>"
+   MARZNESHIN_TG_CHAT_ID="<chat_id>"
+   # Опционально, если на хосте глобальный прокси отключён и Telegram идёт через локальный HTTP-прокси VPN:
+   # MARZNESHIN_TG_PROXY="http://proxy.example:8080"
+   ```
+   Проверьте доставку: `alert-telegram --test`.
+3. **Настройте и включите `systemd --user` таймер (`~/.config/systemd/user/`):**
+   - `marzneshin-watch.service`: `Wants=network-online.target`, `After=network-online.target`, `Type=oneshot`, `ExecStart=/usr/bin/python3 /home/<ваш_пользователь>/.local/bin/cluster-watch --reset-stats`, `SuccessExitStatus=0 1 2`.
+   - `marzneshin-watch.timer`: `OnBootSec=15m`, `OnUnitActiveSec=3h30m`, `RandomizedDelaySec=15m`, `Persistent=true`, `WantedBy=timers.target`.
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user start marzneshin-watch.service
+   journalctl --user -u marzneshin-watch.service -n 30 --no-pager
+   systemctl --user enable --now marzneshin-watch.timer
+   systemctl --user list-timers marzneshin-watch.timer
+   # Проверить, чтобы таймер работал и без активной SSH/GUI-сессии (должно быть Linger=yes):
+   loginctl show-user "$USER" -p Linger
+   ```
+   > **Примечание по SSH в `systemd --user`:** `cluster-watch` подключается неинтерактивно (`BatchMode=yes`). Если SSH-ключ защищён парольной фразой, в user-сессии systemd должен быть доступен `ssh-agent` (`SSH_AUTH_SOCK`).
+4. **Обновление установленных скриптов после правок в репозитории (без перезаписи `.env`):**
+   ```bash
+   cp ~/Development/marzneshin/tools/{cluster_watch,alert_telegram,vpn_admin}.py ~/.local/lib/marzneshin/tools/ && chmod 700 ~/.local/lib/marzneshin/tools/*.py
+   ```
+5. **Откат расписания (при необходимости):**
+   ```bash
+   systemctl --user disable --now marzneshin-watch.timer
+   rm -f ~/.config/systemd/user/marzneshin-watch.{service,timer}
+   systemctl --user daemon-reload
+   ```
 
 ### Команды на мосту (`mos`)
 

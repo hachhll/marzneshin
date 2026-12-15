@@ -21,7 +21,8 @@ from app.xray.config_builder import (
 
 BRIDGE_STATE_SCHEMA_VERSION = 2
 UPSTREAM_ROLES = frozenset({"ai-isolated", "media"})
-USER_PROFILES = frozenset({"ai-owner", "ai-user", "media-selective"})
+USER_PROFILES = frozenset({"ai-owner", "ai-user", "media-selective", "media-router"})
+USER_KINDS = ("person", "router", "device")
 
 UPSTREAM_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 USER_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -172,14 +173,60 @@ def ipv4_slash24(ip: str) -> str:
 def default_platforms_for_profile(profile: str) -> list[str]:
     clean = (profile or "").strip().lower()
     if clean == "ai-owner":
-        return ["android", "ios", "windows", "linux", "openwrt"]
+        return ["android", "ios", "windows", "macos", "linux", "openwrt"]
     if clean == "ai-user":
-        return ["linux"]
+        return ["linux", "macos"]
     if clean == "media-selective":
         return ["android", "ios"]
+    if clean == "media-router":
+        return ["openwrt"]
     raise ValueError(
-        f"Unsupported user profile '{profile}': expected 'ai-owner', 'ai-user', or 'media-selective'"
+        f"Unsupported user profile '{profile}': expected 'ai-owner', 'ai-user', 'media-selective', or 'media-router'"
     )
+
+
+def validate_user_kind(kind: str) -> str:
+    clean = (kind or "").strip().lower()
+    if clean not in USER_KINDS:
+        raise ValueError(
+            f"Unsupported user kind '{kind}': expected one of {USER_KINDS}"
+        )
+    return clean
+
+
+def default_export_folder(profile: str, username: str) -> str:
+    clean_prof = (profile or "").strip().lower()
+    clean_user = validate_user_name(username)
+    if clean_prof == "ai-owner":
+        return "owner"
+    if clean_prof == "ai-user":
+        return f"ai-users/{clean_user}"
+    if clean_prof == "media-router":
+        return f"routers/{clean_user}"
+    if clean_prof == "media-selective":
+        return f"fam/{clean_user}"
+    raise ValueError(f"Unsupported user profile '{profile}'")
+
+
+def validate_export_folder(folder: str) -> str:
+    raw = (folder or "").strip()
+    if not raw:
+        raise ValueError("export_folder cannot be empty")
+    if any(ord(ch) < 32 for ch in raw):
+        raise ValueError("export_folder contains control characters")
+    if raw.startswith(("/", "\\", "~")):
+        raise ValueError(f"export_folder must be a relative path (got '{folder}')")
+    if "\\" in raw:
+        raise ValueError(f"export_folder must use '/' separators (got '{folder}')")
+    parts = [p for p in raw.split("/") if p]
+    if not parts:
+        raise ValueError("export_folder cannot be empty")
+    for part in parts:
+        if part in {".", ".."} or not USER_SLUG_RE.match(part):
+            raise ValueError(
+                f"Invalid export_folder segment '{part}' in '{folder}'"
+            )
+    return "/".join(parts)
 
 
 def normalize_upstream_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -345,6 +392,8 @@ def migrate_bridge_state_v1_to_v2(
                     "platforms": default_platforms_for_profile("ai-owner"),
                     "note": "",
                     "disabled": "owner" in disabled_legacy,
+                    "kind": "person",
+                    "export_folder": "owner",
                     "profile_version": "v1",
                     "singbox_min_version": "1.14",
                     "profile_sha256": "",
@@ -378,6 +427,18 @@ def migrate_bridge_state_v1_to_v2(
                 u_copy["disabled"] = bool(u_copy["disabled"])
             if "note" not in u_copy:
                 u_copy["note"] = ""
+            if not u_copy.get("kind"):
+                u_copy["kind"] = "router" if profile == "media-router" else "person"
+                changed = True
+            else:
+                u_copy["kind"] = validate_user_kind(str(u_copy["kind"]))
+            if not u_copy.get("export_folder"):
+                u_copy["export_folder"] = default_export_folder(profile, clean_user)
+                changed = True
+            else:
+                u_copy["export_folder"] = validate_export_folder(
+                    str(u_copy["export_folder"])
+                )
             if "profile_version" not in u_copy:
                 u_copy["profile_version"] = "v1"
             if "singbox_min_version" not in u_copy:

@@ -139,9 +139,11 @@ def test_bridge_isolation_guards_reject_violations_cleanly():
     }
     assert validate_bridge_isolation(base) == []
 
-    # 0. ai-owner + ai-user on ai-isolated is allowed; ai-user defaults to linux platform
+    # 0. ai-owner + ai-user on ai-isolated is allowed; ai-user defaults to linux + macos
     assert "ai-user" in USER_PROFILES
-    assert default_platforms_for_profile("ai-user") == ["linux"]
+    assert default_platforms_for_profile("ai-user") == ["linux", "macos"]
+    assert "media-router" in USER_PROFILES
+    assert default_platforms_for_profile("media-router") == ["openwrt"]
     with_ai_user = json.loads(json.dumps(base))
     with_ai_user["users"]["worknode"] = {
         "uuid": "44444444-4444-4444-8444-444444444444",
@@ -160,11 +162,25 @@ def test_bridge_isolation_guards_reject_violations_cleanly():
     with pytest.raises(ValueError, match="at most 1 'ai-owner' user"):
         validate_bridge_isolation(too_many)
 
-    # 2. media-selective bound to ai-isolated is rejected
+    # 2. media-selective and media-router bound to ai-isolated are rejected
     wrong_profile = json.loads(json.dumps(base))
     wrong_profile["users"]["owner"]["profile"] = "media-selective"
     with pytest.raises(ValueError, match="only 'ai-owner' and 'ai-user'"):
         validate_bridge_isolation(wrong_profile)
+
+    wrong_router = json.loads(json.dumps(base))
+    wrong_router["users"]["owner"]["profile"] = "media-router"
+    with pytest.raises(ValueError, match="only 'ai-owner' and 'ai-user'"):
+        validate_bridge_isolation(wrong_router)
+
+    # 2b. media-router bound to media upstream is allowed
+    with_router = json.loads(json.dumps(base))
+    with_router["users"]["mather"] = {
+        "uuid": "55555555-5555-4555-8555-555555555555",
+        "upstream": "exit-media-1",
+        "profile": "media-router",
+    }
+    assert validate_bridge_isolation(with_router) == []
 
     # 3. Shared root domain is allowed with a non-fatal operational warning
     assert extract_root_domain("sub1.shared.co.uk") == "shared.co.uk"
@@ -186,3 +202,55 @@ def test_bridge_isolation_guards_reject_violations_cleanly():
     warnings = validate_bridge_isolation(same_subnet)
     assert len(warnings) == 1
     assert "203.0.113.0/24" in warnings[0]
+
+
+def test_user_kind_and_export_folder_validation_and_defaults():
+    from app.bridge_state import (
+        default_export_folder,
+        migrate_bridge_state_v1_to_v2,
+        validate_export_folder,
+        validate_user_kind,
+    )
+
+    assert validate_user_kind("person") == "person"
+    assert validate_user_kind("ROUTER") == "router"
+    assert validate_user_kind("device") == "device"
+    with pytest.raises(ValueError, match="Unsupported user kind"):
+        validate_user_kind("server")
+
+    assert default_export_folder("ai-owner", "owner") == "owner"
+    assert default_export_folder("ai-user", "work") == "ai-users/work"
+    assert default_export_folder("media-router", "mather") == "routers/mather"
+    assert default_export_folder("media-selective", "lena") == "fam/lena"
+
+    assert validate_export_folder("routers/mather/") == "routers/mather"
+    for bad in ("", "/abs/path", "~/home", "../escape", "fam/../etc", "bad\\slash", "bad\x00"):
+        with pytest.raises(ValueError):
+            validate_export_folder(bad)
+
+    v2_legacy_users = {
+        "mode": "bridge",
+        "schema_version": 2,
+        "upstreams": {
+            "exit-media-1": {
+                "role": "media",
+                "ip": "198.51.100.20",
+                "domain": "cdn.media-stream.net",
+                "uuid": "bbbbbbbb-2222-4222-8222-222222222222",
+                "public_key": "pub",
+                "short_id": "a1b2c3d4",
+                "transport": "vision",
+            }
+        },
+        "users": {
+            "lena": {
+                "uuid": "22222222-2222-4222-8222-222222222222",
+                "upstream": "exit-media-1",
+                "profile": "media-selective",
+            }
+        },
+    }
+    norm, changed = migrate_bridge_state_v1_to_v2(v2_legacy_users)
+    assert changed is True
+    assert norm["users"]["lena"]["kind"] == "person"
+    assert norm["users"]["lena"]["export_folder"] == "fam/lena"

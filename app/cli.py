@@ -8,20 +8,25 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from app.bridge_state import (
     BRIDGE_STATE_SCHEMA_VERSION,
+    USER_KINDS,
     atomic_write_json,
     atomic_write_text,
+    default_export_folder,
     default_platforms_for_profile,
     migrate_bridge_state_v1_to_v2,
     normalize_upstream_entry,
     sync_legacy_bridge_fields,
     validate_bridge_isolation,
+    validate_export_folder,
     validate_upstream_name,
+    validate_user_kind,
     validate_user_name,
     validate_uuid_str,
 )
@@ -728,6 +733,8 @@ def user_add(
     profile: str | None = None,
     user_uuid: str | None = None,
     note: str = "",
+    kind: str | None = None,
+    export_folder: str | None = None,
     fingerprint: str = "firefox",
     data_dir: Path,
     credentials_dir: Path,
@@ -749,6 +756,16 @@ def user_add(
         if profile
         else ("ai-owner" if up_role == "ai-isolated" else "media-selective")
     )
+    resolved_kind = (
+        validate_user_kind(kind)
+        if kind
+        else ("router" if resolved_profile == "media-router" else "person")
+    )
+    resolved_export_folder = (
+        validate_export_folder(export_folder)
+        if export_folder
+        else default_export_folder(resolved_profile, clean_name)
+    )
     uid = validate_uuid_str(user_uuid) if user_uuid else str(uuid.uuid4())
 
     candidate_state = copy.deepcopy(state)
@@ -757,6 +774,8 @@ def user_add(
         "upstream": clean_up,
         "profile": resolved_profile,
         "platforms": default_platforms_for_profile(resolved_profile),
+        "kind": resolved_kind,
+        "export_folder": resolved_export_folder,
         "note": note,
         "disabled": False,
         "profile_version": "v1",
@@ -827,6 +846,58 @@ def user_assign(
         xray_test_fn=xray_test_fn,
     )
     return saved_state
+
+
+def user_rotate(
+    state_path: Path,
+    *,
+    name: str,
+    data_dir: Path,
+    credentials_dir: Path,
+    fingerprint: str = "firefox",
+    xray_test_fn: Callable[[Path], tuple[bool, str]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Rotate a user's UUID atomically, re-render their bundle, and rollback on failure."""
+    state = _require_bridge_state(state_path)
+    clean_name = validate_user_name(name)
+    if clean_name not in state.get("users", {}):
+        raise ValueError(f"Unknown user '{clean_name}'")
+
+    user_dir = Path(credentials_dir) / "users" / clean_name
+    backup_parent = tempfile.TemporaryDirectory(prefix="marzneshin-rotate-")
+    backup_dir = Path(backup_parent.name) / clean_name
+    had_bundle = user_dir.exists()
+    if had_bundle:
+        shutil.copytree(user_dir, backup_dir)
+
+    candidate_state = copy.deepcopy(state)
+    candidate_state["users"][clean_name]["uuid"] = str(uuid.uuid4())
+
+    try:
+        bundle_meta = _render_user_bundle_for_state(
+            candidate_state,
+            username=clean_name,
+            credentials_dir=credentials_dir,
+            fingerprint=fingerprint,
+        )
+        uinfo = candidate_state["users"][clean_name]
+        uinfo["profile_version"] = bundle_meta["profile_version"]
+        uinfo["singbox_min_version"] = bundle_meta["singbox_min_version"]
+        uinfo["profile_sha256"] = bundle_meta["profile_sha256"]
+        saved_state, _ = _atomic_apply_bridge_xray_and_save(
+            state_path,
+            candidate_state,
+            data_dir=data_dir,
+            xray_test_fn=xray_test_fn,
+        )
+        return saved_state, bundle_meta
+    except Exception:
+        shutil.rmtree(user_dir, ignore_errors=True)
+        if had_bundle and backup_dir.exists():
+            shutil.copytree(backup_dir, user_dir)
+        raise
+    finally:
+        backup_parent.cleanup()
 
 
 def user_remove(
@@ -1104,9 +1175,13 @@ def _register_user_subparser(sub: argparse._SubParsersAction) -> None:
     p_add.add_argument("name")
     p_add.add_argument("--upstream", required=True)
     p_add.add_argument(
-        "--profile", choices=["ai-owner", "ai-user", "media-selective"], default=None
+        "--profile",
+        choices=["ai-owner", "ai-user", "media-selective", "media-router"],
+        default=None,
     )
     p_add.add_argument("--uuid", default=None)
+    p_add.add_argument("--kind", choices=list(USER_KINDS), default=None)
+    p_add.add_argument("--export-folder", default=None)
     p_add.add_argument("--note", default="")
     p_add.add_argument("--fp", default="firefox")
 
@@ -1125,6 +1200,13 @@ def _register_user_subparser(sub: argparse._SubParsersAction) -> None:
 
     p_rm = u_sub.add_parser("remove", help="Remove user and delete credential bundle")
     p_rm.add_argument("name")
+
+    p_rot = u_sub.add_parser(
+        "rotate", help="Rotate user UUID and re-render credential bundle"
+    )
+    p_rot.add_argument("name")
+    p_rot.add_argument("--fp", default="firefox")
+    p_rot.add_argument("--json", action="store_true", dest="as_json")
 
     p_ref = u_sub.add_parser(
         "refresh",
@@ -1247,6 +1329,8 @@ def _handle_user_command(
                 profile=args.profile,
                 user_uuid=args.uuid,
                 note=args.note,
+                kind=args.kind,
+                export_folder=args.export_folder,
                 fingerprint=args.fp,
                 data_dir=data_dir,
                 credentials_dir=credentials_dir,
@@ -1333,6 +1417,27 @@ def _handle_user_command(
                     ensure_ascii=False,
                 )
             )
+            return 0
+        if args.user_action == "rotate":
+            saved_state, meta = user_rotate(
+                state_path,
+                name=args.name,
+                data_dir=data_dir,
+                credentials_dir=credentials_dir,
+                fingerprint=args.fp,
+            )
+            payload = {
+                "status": "ok",
+                "action": "user-rotate",
+                "user": args.name,
+                "bundle_dir": str(meta["bundle_dir"]),
+                "profile_version": meta["profile_version"],
+                "profile_sha256": meta["profile_sha256"],
+            }
+            if args.as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print(json.dumps(payload, ensure_ascii=False))
             return 0
         if args.user_action == "refresh":
             _, refreshed = user_refresh(

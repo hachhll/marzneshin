@@ -24,8 +24,11 @@ from tools.cluster_watch import (
     assess_node,
     collect_node,
     dispatch_alert_if_needed,
+    evaluate_alert_triggers,
     evaluate_quarantine_candidates,
     parse_node_output,
+    read_recent_incidents,
+    record_incident_atomic,
     run_watch,
     sanitize_alert_text,
 )
@@ -307,7 +310,7 @@ def test_cluster_watch_deltas_restart_unreachable_and_flock(tmp_path: Path):
         lock_path=lock,
         runner=runner_run2,
     )
-    assert code2 == 0
+    assert code2 == 1
     assert "[RESTARTED ]" in rep2
 
     # Held flock skips immediately without SSH calls
@@ -347,7 +350,7 @@ def test_alert_dispatcher_silent_on_ok_sanitized_and_forbidden_on_bridge(tmp_pat
     assert sent == []
 
     warn_list = [NodeAssessment(alias="mos", role="bridge", status="WARN")]
-    raw_msg = "WARN on 151.248.126.10 uuid 11111111-1111-4111-8111-111111111111"
+    raw_msg = "WARN on 198.51.100.10 uuid 11111111-1111-4111-8111-111111111111"
     assert (
         dispatch_alert_if_needed(
             warn_list,
@@ -358,7 +361,7 @@ def test_alert_dispatcher_silent_on_ok_sanitized_and_forbidden_on_bridge(tmp_pat
         )
         is True
     )
-    assert "151.248.126.10" not in sent[0]
+    assert "198.51.100.10" not in sent[0]
     assert "11111111-1111-4111-8111-111111111111" not in sent[0]
     assert "<REDACTED_IP>" in sent[0]
     assert "<REDACTED_UUID>" in sent[0]
@@ -534,3 +537,262 @@ def test_main_env_precedence_and_isolation(tmp_path: Path, monkeypatch) -> None:
     assert calls[-1]["nodes"] == ["mos:bridge", "server-de:exit"]
     assert calls[-1]["protected_users"] == set()
     assert calls[-1]["alert_cmd"] is None
+    assert calls[-1]["thresholds"].user_warn_gb == WatchThresholds.user_warn_gb
+
+
+def test_alert_triggers_user_spike_restart_stats_error_and_env_threshold(tmp_path: Path, monkeypatch) -> None:
+    import tools.cluster_watch as cluster_watch
+
+    ok_nodes = [
+        NodeAssessment(alias="mos", role="bridge", status="OK"),
+        NodeAssessment(alias="server-de", role="exit", status="OK"),
+    ]
+    th10 = WatchThresholds(user_warn_gb=10.0)
+    gb11 = int(11 * (1024**3))
+    gb2 = int(2 * (1024**3))
+
+    # Healthy below threshold -> no triggers
+    bm_ok = NodeMetrics(
+        alias="mos",
+        role="bridge",
+        user_stats_status="ok",
+        user_bytes={"alice": {"uplink": 0, "downlink": gb2}},
+    )
+    assert evaluate_alert_triggers(ok_nodes, bm_ok, th10) == []
+
+    # User traffic spike triggers even when all nodes are OK
+    bm_spike = NodeMetrics(
+        alias="mos",
+        role="bridge",
+        user_stats_status="ok",
+        user_bytes={"alice": {"uplink": 0, "downlink": gb11}},
+    )
+    spike_triggers = evaluate_alert_triggers(ok_nodes, bm_spike, th10)
+    assert len(spike_triggers) == 1
+    assert "alice" in spike_triggers[0]
+
+    # StatsService failure triggers alert
+    bm_err = NodeMetrics(alias="mos", role="bridge", user_stats_status="unavailable")
+    err_triggers = evaluate_alert_triggers(ok_nodes, bm_err, th10)
+    assert any("stats: unavailable" in t for t in err_triggers)
+
+    # RESTARTED node triggers alert
+    restarted_nodes = [NodeAssessment(alias="mos", role="bridge", status="RESTARTED")]
+    assert any("RESTARTED" in t for t in evaluate_alert_triggers(restarted_nodes, bm_ok, th10))
+
+    # End-to-end run_watch: user spike -> exit 1 & alert dispatched
+    sent_alerts: list[str] = []
+
+    def runner_spike(cmd, **kwargs):
+        if cmd == ["/fake-alert"]:
+            sent_alerts.append(kwargs.get("input", ""))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "mos" in cmd:
+            out = _sample_ssh_output(
+                stats_json=json.dumps(
+                    {"stat": [{"name": "user>>>alice>>>traffic>>>downlink", "value": str(gb11)}]}
+                )
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=_sample_ssh_output(), stderr="")
+
+    code_spike, rep_spike = run_watch(
+        ["mos:bridge", "server-de:exit"],
+        snapshot_path=tmp_path / "snap1.json",
+        lock_path=tmp_path / "lock1.lock",
+        alert_cmd="/fake-alert",
+        thresholds=th10,
+        runner=runner_spike,
+    )
+    assert code_spike == 1
+    assert "[WARN]" in rep_spike
+    assert len(sent_alerts) == 1
+    assert "alice" in sent_alerts[0]
+
+    # End-to-end run_watch: StatsService unavailable -> exit 1 & alert dispatched
+    sent_alerts.clear()
+
+    def runner_stats_err(cmd, **kwargs):
+        if cmd == ["/fake-alert"]:
+            sent_alerts.append(kwargs.get("input", ""))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "mos" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=_sample_ssh_output(stats_json="__STATS_UNAVAILABLE__"), stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout=_sample_ssh_output(), stderr="")
+
+    code_err, rep_err = run_watch(
+        ["mos:bridge", "server-de:exit"],
+        snapshot_path=tmp_path / "snap2.json",
+        lock_path=tmp_path / "lock2.lock",
+        alert_cmd="/fake-alert",
+        thresholds=th10,
+        runner=runner_stats_err,
+    )
+    assert code_err == 1
+    assert "status=unavailable" in rep_err
+    assert len(sent_alerts) == 1
+
+    # Precedence for MARZNESHIN_USER_WARN_GB / --user-warn-gb: CLI > env > file > default
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        cluster_watch,
+        "run_watch",
+        lambda nodes, **kw: (calls.append(kw) or 0, "OK"),
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text("MARZNESHIN_USER_WARN_GB=12.5\n", encoding="utf-8")
+    env_file.chmod(0o600)
+
+    assert cluster_watch.main([], env_file=env_file, environ={}) == 0
+    assert calls[-1]["thresholds"].user_warn_gb == 12.5
+
+    assert cluster_watch.main([], env_file=env_file, environ={"MARZNESHIN_USER_WARN_GB": "8.0"}) == 0
+    assert calls[-1]["thresholds"].user_warn_gb == 8.0
+
+    assert (
+        cluster_watch.main(
+            ["--user-warn-gb", "5.5"],
+            env_file=env_file,
+            environ={"MARZNESHIN_USER_WARN_GB": "8.0"},
+        )
+        == 0
+    )
+    assert calls[-1]["thresholds"].user_warn_gb == 5.5
+
+
+def test_bounded_incident_log_persistence_on_alert_failure_and_silent_on_ok(tmp_path: Path, capsys) -> None:
+    import stat
+
+    snap = tmp_path / "snap.json"
+    lock = tmp_path / "watch.lock"
+    alert_log = tmp_path / "alerts.log"
+
+    # 1. Healthy run stays silent: no alerts.log written, no alert command called
+    alert_calls: list[list[str]] = []
+
+    def runner_ok(cmd, **kwargs):
+        if cmd == ["/fake-alert"]:
+            alert_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "mos" in cmd:
+            out = _sample_ssh_output(
+                stats_json=json.dumps(
+                    {"stat": [{"name": "user>>>alice>>>traffic>>>downlink", "value": "1048576"}]}
+                )
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=_sample_ssh_output(), stderr="")
+
+    code_ok, _ = run_watch(
+        ["mos:bridge", "server-de:exit"],
+        snapshot_path=snap,
+        lock_path=lock,
+        alert_log_path=alert_log,
+        alert_cmd="/fake-alert",
+        runner=runner_ok,
+    )
+    assert code_ok == 0
+    assert not alert_log.exists()
+    assert alert_calls == []
+
+    # 2. Anomaly with failing alert_cmd: alerts.log written BEFORE dispatch, 0 retries, snapshot intact
+    gb20 = int(20 * (1024**3))
+    existed_during_dispatch: list[bool] = []
+
+    def runner_fail_alert(cmd, **kwargs):
+        if cmd == ["/fake-alert"]:
+            alert_calls.append(cmd)
+            existed_during_dispatch.append(alert_log.exists())
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="network unreachable")
+        if "mos" in cmd:
+            out = _sample_ssh_output(
+                stats_json=json.dumps(
+                    {"stat": [{"name": "user>>>bob>>>traffic>>>downlink", "value": str(gb20)}]}
+                )
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=_sample_ssh_output(), stderr="")
+
+    code_fail, _ = run_watch(
+        ["mos:bridge", "server-de:exit"],
+        snapshot_path=snap,
+        lock_path=lock,
+        alert_log_path=alert_log,
+        reset_stats=True,
+        alert_cmd="/fake-alert",
+        runner=runner_fail_alert,
+    )
+    err_out = capsys.readouterr().err
+    assert code_fail == 1
+    assert existed_during_dispatch == [True]
+    assert len(alert_calls) == 1  # strictly 0 retries
+    assert "without retry" in err_out
+    assert snap.exists()
+    assert stat.S_IMODE(alert_log.stat().st_mode) == 0o600
+    entries = read_recent_incidents(alert_log)
+    assert len(entries) == 1
+    assert "bob" in entries[0]
+
+    # 3. Alert command timeout also fails fast without retry
+    timeout_calls: list[list[str]] = []
+
+    def runner_timeout_alert(cmd, **kwargs):
+        timeout_calls.append(cmd)
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+
+    ok_dispatched = dispatch_alert_if_needed(
+        [NodeAssessment(alias="mos", role="bridge", status="WARN")],
+        "WARN 198.51.100.7 11111111-1111-4111-8111-111111111111",
+        alert_cmd="/fake-alert",
+        bridge_state_path=tmp_path / "missing.json",
+        runner=runner_timeout_alert,
+    )
+    assert ok_dispatched is False
+    assert len(timeout_calls) == 1
+    assert "without retry" in capsys.readouterr().err
+
+    # 4. Bounded 20-entry cap + IPv4/UUID redaction
+    cap_log = tmp_path / "capped-alerts.log"
+    for idx in range(1, 26):
+        record_incident_atomic(
+            cap_log,
+            f"INCIDENT #{idx} host 203.0.113.{idx} uuid 11111111-1111-4111-8111-111111111111",
+        )
+    capped = read_recent_incidents(cap_log)
+    assert len(capped) == 20
+    assert "INCIDENT #6" in capped[0]
+    assert "INCIDENT #25" in capped[-1]
+    assert "203.0.113." not in cap_log.read_text(encoding="utf-8")
+    assert "11111111-1111-4111-8111-111111111111" not in cap_log.read_text(encoding="utf-8")
+    assert stat.S_IMODE(cap_log.stat().st_mode) == 0o600
+
+
+def test_systemd_template_and_env_example_hygiene(capsys) -> None:
+    import tools.cluster_watch as cluster_watch
+
+    assert cluster_watch.main(["--print-systemd-example"]) == 0
+    tpl = capsys.readouterr().out
+    for required in (
+        "--reset-stats",
+        "Wants=network-online.target",
+        "After=network-online.target",
+        "SuccessExitStatus=0 1 2",
+        "OnUnitActiveSec=3h30m",
+        "RandomizedDelaySec=15m",
+        "Persistent=true",
+    ):
+        assert required in tpl
+
+    env_example = (Path(__file__).resolve().parents[1] / "tools" / ".env.example").read_text(
+        encoding="utf-8"
+    )
+    for key in (
+        "MARZNESHIN_USER_WARN_GB",
+        "MARZNESHIN_ALERT_CMD",
+        "MARZNESHIN_TG_BOT_TOKEN",
+        "MARZNESHIN_TG_CHAT_ID",
+        "MARZNESHIN_TG_PROXY",
+    ):
+        assert key in env_example
