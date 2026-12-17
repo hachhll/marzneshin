@@ -796,3 +796,107 @@ def test_systemd_template_and_env_example_hygiene(capsys) -> None:
         "MARZNESHIN_TG_PROXY",
     ):
         assert key in env_example
+
+
+def test_role_aware_exit_thresholds_aborts_and_short_window_projection() -> None:
+    from tools.cluster_watch import format_report
+
+    th = WatchThresholds()
+    base_ts = 1_800_000_000
+    full_window = th.baseline_window_secs  # 3.5h = 12600s
+
+    prev_snap = {
+        "timestamp": base_ts,
+        "syn_retrans": 1000,
+        "tcp_timeouts": 2000,
+        "embryonic_rsts": 500,
+        "abort_on_timeout": 10,
+        "xray_started_at": "2026-12-01T00:00:00Z",
+    }
+
+    # 1. Moderate daytime deltas (+130 SYN_RETR, +300 TIMEOUTS, +15 ABORTS) over 3.5h:
+    #    OK on bridge (mos), WARN/CRIT on exit (server-de-fam1)
+    m_bridge = NodeMetrics(
+        alias="mos",
+        role="bridge",
+        timestamp=base_ts + full_window,
+        syn_retrans=1130,
+        tcp_timeouts=2300,
+        embryonic_rsts=540,
+        abort_on_timeout=25,
+        xray_status="running",
+        nginx_status="running",
+        xray_started_at="2026-12-01T00:00:00Z",
+        mem_total_mb=1961,
+        mem_avail_mb=1400,
+        tcpmss_rules=1,
+    )
+    a_bridge = assess_node(m_bridge, prev_snap, th)
+    assert a_bridge.status == "OK"
+    assert a_bridge.delta_abort == 15
+
+    m_exit = NodeMetrics(
+        alias="server-de-fam1",
+        role="exit",
+        timestamp=base_ts + full_window,
+        syn_retrans=1130,
+        tcp_timeouts=2300,
+        embryonic_rsts=540,
+        abort_on_timeout=25,
+        xray_status="running",
+        nginx_status="running",
+        xray_started_at="2026-12-01T00:00:00Z",
+        mem_total_mb=907,
+        mem_avail_mb=430,
+        tcpmss_rules=1,
+    )
+    a_exit = assess_node(m_exit, prev_snap, th)
+    assert a_exit.status == "WARN"
+    assert any("TCPSynRetrans +130" in r for r in a_exit.reasons)
+    assert any("TCPTimeouts +300" in r for r in a_exit.reasons)
+    assert any("TCPAbortOnTimeout +15" in r for r in a_exit.reasons)
+
+    # 2. Report includes ABORTS column and delta
+    report = format_report([a_bridge, a_exit], m_bridge, th)
+    assert "ABORTS" in report
+    assert "+15" in report
+
+    # 3. Short-window (24m = 1440s) burst on exit is rate-projected to CRIT,
+    #    while small background noise (+8 SYN, +10 TO, +1 ABORT) stays OK
+    m_exit_burst = NodeMetrics(
+        alias="server-de-fam1",
+        role="exit",
+        timestamp=base_ts + 1440,
+        syn_retrans=1142,
+        tcp_timeouts=2367,
+        embryonic_rsts=505,
+        abort_on_timeout=36,
+        xray_status="running",
+        nginx_status="running",
+        xray_started_at="2026-12-01T00:00:00Z",
+        mem_total_mb=907,
+        mem_avail_mb=430,
+        tcpmss_rules=1,
+    )
+    a_burst = assess_node(m_exit_burst, prev_snap, th)
+    assert a_burst.status == "CRIT"
+    assert any("/3.5h" in r for r in a_burst.reasons)
+
+    m_exit_quiet = NodeMetrics(
+        alias="oblako-fam1",
+        role="exit",
+        timestamp=base_ts + 1440,
+        syn_retrans=1008,
+        tcp_timeouts=2010,
+        embryonic_rsts=505,
+        abort_on_timeout=11,
+        xray_status="running",
+        nginx_status="running",
+        xray_started_at="2026-12-01T00:00:00Z",
+        mem_total_mb=961,
+        mem_avail_mb=550,
+        tcpmss_rules=1,
+    )
+    a_quiet = assess_node(m_exit_quiet, prev_snap, th)
+    assert a_quiet.status == "OK"
+

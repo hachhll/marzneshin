@@ -43,6 +43,7 @@ from tools.cluster_watch import (  # noqa: E402
 
 DEFAULT_EXPORT_DIR = Path.home() / "vpn-distrib"
 DEFAULT_REMOTE_REPO_DIR = "/opt/marzneshin"
+DEFAULT_SELF_TEST_TIMEOUT = 30
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 USER_KINDS = ("person", "router", "device")
 
@@ -211,6 +212,7 @@ def _default_ssh_runner(
     return subprocess.run(
         [
             "ssh",
+            "-n",
             "-o",
             f"ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT}",
             "-o",
@@ -224,6 +226,7 @@ def _default_ssh_runner(
             alias,
             remote_cmd,
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=timeout,
     )
@@ -250,18 +253,24 @@ class BridgeSSHClient:
         return f"cd {shlex.quote(self.remote_repo_dir)} && sudo ./script.sh {quoted}"
 
     def run_script(
-        self, args: list[str], *, mutating: bool = False, alias: str | None = None
+        self,
+        args: list[str],
+        *,
+        mutating: bool = False,
+        alias: str | None = None,
+        timeout: int = DEFAULT_HOST_CMD_TIMEOUT,
     ) -> str:
         target = alias or self.bridge_alias
         cmd = self._script_cmd(args)
         if mutating and self.dry_run:
             print(f"[DRY-RUN] ssh {target} {shlex.quote(cmd)}")
             return ""
-        res = self._runner(target, cmd, timeout=DEFAULT_HOST_CMD_TIMEOUT)
+        res = self._runner(target, cmd, timeout=timeout)
         stdout = res.stdout.decode("utf-8", errors="replace").strip()
         stderr = res.stderr.decode("utf-8", errors="replace").strip()
         if res.returncode != 0:
-            raise RuntimeError(stderr or stdout or f"SSH command failed ({res.returncode})")
+            detail = "\n".join(part for part in (stdout, stderr) if part)
+            raise RuntimeError(detail or f"SSH command failed ({res.returncode})")
         return stdout
 
     def list_upstreams(self) -> dict[str, Any]:
@@ -354,7 +363,12 @@ class BridgeSSHClient:
         )
 
     def self_test(self, alias: str) -> str:
-        return self.run_script(["self-test"], mutating=False, alias=alias)
+        return self.run_script(
+            ["self-test"],
+            mutating=False,
+            alias=alias,
+            timeout=DEFAULT_SELF_TEST_TIMEOUT,
+        )
 
     def stream_user_bundle(self, name: str) -> bytes:
         clean = validate_safe_name(name, "user")
@@ -729,6 +743,9 @@ class AdminConsole:
                 argv.append("--reset-stats")
             self._watch_fn(argv)
         elif choice == "3":
+            known = ", ".join(a for a, _ in self.config.watch_nodes)
+            if known:
+                self._print(f"  Nodes: {known}")
             alias = self._ask("Node SSH alias", self.config.bridge_alias)
             out = self.ssh.self_test(alias)
             self._print(out or "[OK] self-test completed.")
@@ -795,10 +812,17 @@ class AdminConsole:
                 "\n  [3] Enable             [7] Show details       [11] Diagnostics (watch/self-test)"
                 "\n  [4] Assign upstream    [8] Sync all -> local  [0] Exit"
             )
-            choice = self._ask("Select action", "0")
+            try:
+                choice = self._ask("Select action", "0")
+            except (EOFError, KeyboardInterrupt):
+                self._print("")
+                return 0
             try:
                 if not self.run_once(choice):
                     return 0
+            except (EOFError, KeyboardInterrupt):
+                self._print("")
+                return 0
             except Exception as exc:
                 self._print(f"[ERR] {exc}")
 

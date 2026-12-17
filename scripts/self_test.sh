@@ -12,6 +12,7 @@ else
     DATA_DIR_VAL="${MARZNESHIN_DATA_DIR:-/var/lib/marzneshin}"
     exec docker compose -f "${ROOT_DIR}/docker-compose.yml" run --rm \
         -v "${DATA_DIR_VAL}:${DATA_DIR_VAL}" \
+        -v "${ROOT_DIR}/app:/app/app:ro" \
         -e APPLIANCE_DOMAIN="${APPLIANCE_DOMAIN:-}" \
         -e XRAY_CONFIG_PATH="${XRAY_CONFIG_PATH:-${DATA_DIR_VAL}/xray/config.json}" \
         -e NGINX_RUNTIME_DIR="${NGINX_RUNTIME_DIR:-${DATA_DIR_VAL}/nginx-runtime}" \

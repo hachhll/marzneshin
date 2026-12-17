@@ -271,3 +271,47 @@ def test_diagnostics_alerts_log_view_test_hook_and_non_reset_watch(tmp_path: Pat
     con5_dry.action_diagnostics()
     assert len(alert_tests) == 2  # dry-run did not call alert_test_fn
     assert any("[DRY-RUN]" in line for line in lines5_dry)
+
+
+def test_self_test_preserves_stdout_on_failure_and_uses_extended_timeout(tmp_path: Path):
+    from tools.vpn_admin import DEFAULT_SELF_TEST_TIMEOUT
+
+    seen_timeouts: list[int] = []
+
+    def fake_fail_self_test(alias: str, cmd: str, *, timeout: int = 15):
+        seen_timeouts.append(timeout)
+        return subprocess.CompletedProcess(
+            ["ssh"],
+            1,
+            stdout=b"[FAIL] xray_config_safety: sample failure\n[PASS] nginx_zero_log\n",
+            stderr=b"Container marzneshin-xray-run-abc Creating\nContainer marzneshin-xray-run-abc Created\n",
+        )
+
+    ssh = BridgeSSHClient("mos", runner=fake_fail_self_test)
+    with pytest.raises(RuntimeError) as exc_info:
+        ssh.self_test("mos")
+    msg = str(exc_info.value)
+    assert "[FAIL] xray_config_safety: sample failure" in msg
+    assert seen_timeouts == [DEFAULT_SELF_TEST_TIMEOUT]
+    assert DEFAULT_SELF_TEST_TIMEOUT >= 30
+
+    # Console.run exits 0 cleanly on EOF instead of raising EOFError
+    cfg = AdminConfig(
+        bridge_alias="mos",
+        watch_nodes=[("mos", "bridge")],
+        protected_users={"owner"},
+        export_dir=tmp_path / "vpn-distrib",
+    )
+    ok_ssh = BridgeSSHClient(
+        "mos",
+        runner=lambda a, c, *, timeout=15: subprocess.CompletedProcess(
+            ["ssh"], 0, stdout=b"{}", stderr=b""
+        ),
+    )
+
+    def raise_eof(_prompt: str) -> str:
+        raise EOFError
+
+    con = AdminConsole(cfg, ok_ssh, LocalExporter(cfg.export_dir), input_fn=raise_eof, print_fn=lambda *_: None)
+    assert con.run() == 0
+

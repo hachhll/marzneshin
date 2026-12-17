@@ -896,7 +896,7 @@ issue_acme_certificate_if_needed() {
         /root/.acme.sh/acme.sh --issue \
         -d "$DOMAIN" \
         -w "${DATA_DIR}/acme-webroot" \
-        --keylength ec-256 \
+        --keylength ec-384 \
         --accountemail "$email" \
         --server letsencrypt; then
         docker compose -f "${COMPOSE_PROJECT_DIR}/docker-compose.yml" exec -T nginx \

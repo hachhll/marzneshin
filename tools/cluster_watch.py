@@ -134,21 +134,55 @@ class NodeAssessment:
     delta_timeouts: int | None = None
     delta_rsts: int | None = None
     delta_abort: int | None = None
+    elapsed_secs: int | None = None
     reasons: list[str] = field(default_factory=list)
     metrics: NodeMetrics | None = None
 
 
+DEFAULT_BASELINE_WINDOW_SECS = 12600  # 3.5h scheduled timer window
+MIN_RATE_PROJECTION_SECS = 300  # avoid extrapolating <5m bursts
+
+
 @dataclass
 class WatchThresholds:
-    syn_retrans_warn: int = 300
-    syn_retrans_crit: int = 1000
-    rsts_warn: int = 200
-    rsts_crit: int = 800
-    timeouts_warn: int = 5000
+    # Bridge (mos) thresholds: higher baseline noise from RU mobile/home last-mile clients
+    syn_retrans_warn: int = 1000
+    syn_retrans_crit: int = 3000
+    rsts_warn: int = 400
+    rsts_crit: int = 1200
+    timeouts_warn: int = 8000
+    timeouts_crit: int = 20000
+    abort_warn: int = 1000
+    abort_crit: int = 3000
+    # Exit node thresholds: strict — exits talk only to mos (XHTTP+xmux) + clean DC internet
+    exit_syn_retrans_warn: int = 100
+    exit_syn_retrans_crit: int = 300
+    exit_rsts_warn: int = 250
+    exit_rsts_crit: int = 800
+    exit_timeouts_warn: int = 250
+    exit_timeouts_crit: int = 1000
+    exit_abort_warn: int = 10
+    exit_abort_crit: int = 40
+    baseline_window_secs: int = DEFAULT_BASELINE_WINDOW_SECS
     mem_avail_warn_mb: int = 150
     disk_warn_pct: int = 85
     user_warn_gb: float = 15.0
     user_quarantine_gb: float = 25.0
+
+    def limits_for_role(self, role: str) -> dict[str, tuple[int, int]]:
+        if role == "exit":
+            return {
+                "syn_retrans": (self.exit_syn_retrans_warn, self.exit_syn_retrans_crit),
+                "rsts": (self.exit_rsts_warn, self.exit_rsts_crit),
+                "timeouts": (self.exit_timeouts_warn, self.exit_timeouts_crit),
+                "abort": (self.exit_abort_warn, self.exit_abort_crit),
+            }
+        return {
+            "syn_retrans": (self.syn_retrans_warn, self.syn_retrans_crit),
+            "rsts": (self.rsts_warn, self.rsts_crit),
+            "timeouts": (self.timeouts_warn, self.timeouts_crit),
+            "abort": (self.abort_warn, self.abort_crit),
+        }
 
 
 def parse_node_spec(spec: str) -> tuple[str, str]:
@@ -304,6 +338,7 @@ def collect_node(
 
     cmd = [
         "ssh",
+        "-n",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -411,6 +446,7 @@ def assess_node(
     d_to: int | None = None
     d_rst: int | None = None
     d_ab: int | None = None
+    elapsed_secs: int | None = None
 
     if previous:
         prev_started = str(previous.get("xray_started_at", ""))
@@ -422,23 +458,41 @@ def assess_node(
             d_to = current.tcp_timeouts - int(previous.get("tcp_timeouts", 0))
             d_rst = current.embryonic_rsts - int(previous.get("embryonic_rsts", 0))
             d_ab = current.abort_on_timeout - int(previous.get("abort_on_timeout", 0))
+            prev_ts = int(previous.get("timestamp", 0) or 0)
+            if prev_ts > 0 and current.timestamp > prev_ts:
+                elapsed_secs = current.timestamp - prev_ts
             if min(d_syn, d_to, d_rst, d_ab) < 0:
                 restarted = True
                 d_syn = d_to = d_rst = d_ab = None
                 bump("RESTARTED", "kernel counters reset (host rebooted)")
 
-    if not restarted and d_syn is not None:
-        if d_syn >= thresholds.syn_retrans_crit:
-            bump("CRIT", f"TCPSynRetrans +{d_syn} (>= {thresholds.syn_retrans_crit})")
-        elif d_syn >= thresholds.syn_retrans_warn:
-            bump("WARN", f"TCPSynRetrans +{d_syn} (>= {thresholds.syn_retrans_warn})")
-    if not restarted and d_rst is not None:
-        if d_rst >= thresholds.rsts_crit:
-            bump("CRIT", f"EmbryonicRsts +{d_rst} (>= {thresholds.rsts_crit})")
-        elif d_rst >= thresholds.rsts_warn:
-            bump("WARN", f"EmbryonicRsts +{d_rst} (>= {thresholds.rsts_warn})")
-    if not restarted and d_to is not None and d_to >= thresholds.timeouts_warn:
-        bump("WARN", f"TCPTimeouts +{d_to} (>= {thresholds.timeouts_warn})")
+    def check_counter(label: str, raw: int | None, warn: int, crit: int) -> None:
+        if restarted or raw is None:
+            return
+        projected: int | None = None
+        if (
+            elapsed_secs is not None
+            and MIN_RATE_PROJECTION_SECS <= elapsed_secs < thresholds.baseline_window_secs
+        ):
+            min_floor = max(5, warn // 4)
+            if raw >= min_floor:
+                projected = int(round(raw * thresholds.baseline_window_secs / elapsed_secs))
+        effective = max(raw, projected) if projected is not None else raw
+        rate_note = (
+            f" (~{projected}/3.5h)"
+            if projected is not None and projected > raw and raw < crit
+            else ""
+        )
+        if effective >= crit:
+            bump("CRIT", f"{label} +{raw}{rate_note} (>= {crit})")
+        elif effective >= warn:
+            bump("WARN", f"{label} +{raw}{rate_note} (>= {warn})")
+
+    limits = thresholds.limits_for_role(current.role)
+    check_counter("TCPSynRetrans", d_syn, *limits["syn_retrans"])
+    check_counter("EmbryonicRsts", d_rst, *limits["rsts"])
+    check_counter("TCPTimeouts", d_to, *limits["timeouts"])
+    check_counter("TCPAbortOnTimeout", d_ab, *limits["abort"])
 
     if current.xray_status != "running":
         bump("CRIT", f"marzneshin-xray status={current.xray_status}")
@@ -463,6 +517,7 @@ def assess_node(
         delta_timeouts=d_to,
         delta_rsts=d_rst,
         delta_abort=d_ab,
+        elapsed_secs=elapsed_secs,
         reasons=reasons,
         metrics=current,
     )
@@ -533,13 +588,14 @@ def format_report(
     ts_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     lines.append(f"=== MARZNESHIN PASSIVE CLUSTER STATUS ({ts_str}) ===")
     lines.append(
-        f"{'NODE':<14} {'ROLE':<7} {'STATUS':<12} {'SYN_RETR':<10} {'TIMEOUTS':<10} {'RSTS':<8} {'ESTAB':<6} {'RAM_AVAIL':<10} {'XRAY/NGINX'}"
+        f"{'NODE':<14} {'ROLE':<7} {'STATUS':<12} {'SYN_RETR':<10} {'TIMEOUTS':<10} {'RSTS':<8} {'ABORTS':<8} {'ESTAB':<6} {'RAM_AVAIL':<10} {'XRAY/NGINX'}"
     )
     for a in assessments:
         m = a.metrics
         syn_s = f"+{a.delta_syn_retrans}" if a.delta_syn_retrans is not None else "n/a"
         to_s = f"+{a.delta_timeouts}" if a.delta_timeouts is not None else "n/a"
         rst_s = f"+{a.delta_rsts}" if a.delta_rsts is not None else "n/a"
+        ab_s = f"+{a.delta_abort}" if a.delta_abort is not None else "n/a"
         if m and m.reachable:
             ram_s = f"{m.mem_avail_mb}/{m.mem_total_mb}M"
             ctr_s = f"{m.xray_status}(r={m.xray_restarts})/{m.nginx_status}(r={m.nginx_restarts})"
@@ -549,7 +605,7 @@ def format_report(
             ctr_s = "-"
             estab_s = "-"
         lines.append(
-            f"{a.alias:<14} {a.role:<7} [{a.status:<10}] {syn_s:<10} {to_s:<10} {rst_s:<8} {estab_s:<6} {ram_s:<10} {ctr_s}"
+            f"{a.alias:<14} {a.role:<7} [{a.status:<10}] {syn_s:<10} {to_s:<10} {rst_s:<8} {ab_s:<8} {estab_s:<6} {ram_s:<10} {ctr_s}"
         )
         for r in a.reasons:
             lines.append(f"  -> {r}")
